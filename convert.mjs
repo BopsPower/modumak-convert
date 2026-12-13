@@ -336,7 +336,8 @@ let MODU = null
 async function hasModu() { try { await fs.access(MODU_RENDER); await fs.access(MODU_RENDER_CFG); await run('which', ['lame']); return true } catch { return false } }
 async function midiToMp3Modu(work) {
   // 6분 곡이 2코어에서 약 1.5~5분 — 넉넉히 30분
-  const { stdout } = await run(MODU_RENDER, ['--config', MODU_RENDER_CFG, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
+  // 스템 앞 1초 무음(--stems-lead 1): 사이트 믹서가 소리를 끈 채 먼저 돌려 악기끼리 맞춘 뒤 켬 — 곡 맨 앞에서도(대표 12/14 시작 싱크)
+  const { stdout } = await run(MODU_RENDER, ['--config', MODU_RENDER_CFG, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems', '--stems-lead', '1'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
   await run('lame', ['--quiet', '-V', '4', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
   await fs.rm(path.join(work, 'score.wav'), { force: true })
   const stems = []
@@ -398,7 +399,7 @@ async function phaseAudio(score) {
     for (const g of stems) {
       try { await upload(`${base}/stems/${g}.mp3`, path.join(work, 'stems', `${g}.mp3`), 'audio/mpeg'); upStems.push(g) } catch (e) { errors.push(`stems/${g}: ` + e.message) }
     }
-    patch.stems = upStems.length ? upStems : null
+    patch.stems = upStems.length ? [...upStems, 'lead1000'] : null // lead1000 = 스템 앞 무음 1초(사이트가 X-Score-Stems-Lead로 씀)
     if (files.includes('score.mid')) patch.midi_path = `${base}/score.mid`
     if (files.includes('score.mpos')) {
       try {
