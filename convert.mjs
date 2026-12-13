@@ -491,8 +491,10 @@ async function markFmt(id, fmt) {
   const { error } = await sb.from('scores').update({ mp3_fmt: fmt }).eq('id', id)
   if (error) throw new Error('표시 실패: ' + error.message)
 }
+// 작업 폴더는 메모리(/dev/shm)에 — 곡마다 WAV 수십 MB를 썼다 지우는데, 작은 디스크(20GB 균형 PD ≈ 5MB/초)가 병목이 되지 않게
+const FIX_TMP = await fs.access('/dev/shm').then(() => '/dev/shm', () => os.tmpdir())
 async function fixVbrOne(s) {
-  const work = await fs.mkdtemp(path.join(os.tmpdir(), 'cbr-'))
+  const work = await fs.mkdtemp(path.join(FIX_TMP, 'cbr-'))
   try {
     const { data: blob, error } = await sb.storage.from('scores').download(s.mp3_path)
     if (error || !blob) throw new Error('받기 실패: ' + (error?.message ?? '빈 파일'))
