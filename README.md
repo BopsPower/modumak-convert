@@ -25,3 +25,10 @@ sudo systemctl restart modumak-convert && sudo journalctl -u modumak-convert -f
 ## 코드 갱신
 VM 메타데이터 `startup-script`가 부팅할 때마다 `git pull` + 재시작 → GCP 콘솔에서 VM **재설정(Reset)** 만 누르면 최신 코드.
 재설정 때 '그리는 중(converting)'이던 악보는 SQL로 `pending`으로 되돌림.
+
+## 기존 VBR MP3 → CBR 바꾸기 (2026-12-14)
+가변 비트레이트(VBR) MP3는 브라우저가 중간으로 옮길 때 실제 소리가 수백 ms~1초 넘게 어긋남(악보 싱크). 새로 만드는 MP3는 모두 `lame --cbr`.
+11/12~12/13에 만든 12,852개는 할 일이 없을 때 하나씩 풀어서 CBR 128k로 다시 만들어 같은 자리에 덮어씀(`fixVbrSome`, 안전장치는 코드 주석).
+- 진행: `select mp3_fmt is not null as done, count(*) from scores where mp3_path is not null group by 1;` · 실패: `mp3_fmt like 'fail:%'`
+- CPU가 4개 이상이면 CPU 수만큼 한꺼번에(`FIX_VBR_PAR`로 바꿈). 끄기: `/etc/modumak-convert.env`에 `FIX_VBR=0`
+- 빨리 끝내려면 VM을 잠깐 큰 것으로(중지 → 머신 유형 변경 → 시작), 끝나면 e2-small로 되돌림(결제 변경 = 대표 확인)

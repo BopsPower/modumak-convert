@@ -11,6 +11,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { wavShift, mp3Kind } from './wavshift.mjs'
 
 const run = promisify(execFile)
 const SUPABASE_URL = process.env.SUPABASE_URL
@@ -403,6 +404,8 @@ async function phaseAudio(score) {
     }
     patch.stems = upStems.length ? [...upStems, 'lead1000'] : null // lead1000 = 스템 앞 무음 1초(사이트가 X-Score-Stems-Lead로 씀)
     if (files.includes('score.mid')) patch.midi_path = `${base}/score.mid`
+    // MP3 형식 표시(156_mp3_cbr.sql): 고정 비트레이트면 'cbr', 아니면(뮤즈스코어가 직접 만든 것 등) 비워 둬서 아래 'CBR 바꾸기'가 나중에 손봄
+    try { patch.mp3_fmt = mp3Kind(await fs.readFile(path.join(work, 'score.mp3'))) === 'cbr' ? 'cbr' : null } catch { patch.mp3_fmt = null }
     if (files.includes('score.mpos')) {
       try {
         const mj = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }])
@@ -471,12 +474,88 @@ async function promoteHold() {
   return 0
 }
 
+// ── 기존 VBR MP3 → CBR 바꾸기 (2026-12-14, 대표 "진행해") ──
+// 왜: 가변 비트레이트(VBR) MP3는 브라우저가 중간으로 옮길 때 자리를 어림짐작해서 실제 소리가 수백 ms~1초 넘게 어긋남(악보·악기끼리 싱크).
+//     고정(CBR)은 0~27ms. 11/12~12/13에 만든 12,852개(29.6GB)가 전부 VBR(-V 5) → 할 일이 없을 때 하나씩 풀어서 CBR로 다시 만들어 같은 자리에 덮어씀.
+// 순서: DB 함수 convert_next_vbr(합본 먼저, 많이 본 곡부터). 표시: scores.mp3_fmt = 'cbr' | 'fail:…' (modu-lms supabase/156_mp3_cbr.sql)
+// 안전장치: ① 다시 만든 MP3를 풀어 원래 것과 같은 자리에서 시작하는지 확인(wavshift.mjs — 처음 20개는 모두, 그 뒤 25개마다. 1ms 넘게 밀리면 올리지 않음)
+//          ② 그사이 악보가 다시 변환됐으면 덮어쓰지 않음 ③ 5번 연속 실패하면 멈춤(서비스 다시 시작하면 이어서)
+// 큰 서버에서는 CPU 수만큼 한꺼번에(FIX_VBR_PAR). 끄기: FIX_VBR=0
+const FIX_VBR = process.env.FIX_VBR !== '0'
+const FIX_PAR = Math.max(1, Number(process.env.FIX_VBR_PAR) || (os.cpus().length >= 4 ? os.cpus().length : 1))
+const FIX_KBPS = String(process.env.FIX_VBR_KBPS || 128)
+let vbrQueue = [], vbrWaitUntil = 0, vbrFailRun = 0, vbrStop = false, vbrCount = 0, vbrVerified = 0, vbrSecs = 0
+const vbrSeen = new Map()
+const sameTime = (a, b) => (a == null && b == null) || new Date(a).getTime() === new Date(b).getTime()
+async function markFmt(id, fmt) {
+  const { error } = await sb.from('scores').update({ mp3_fmt: fmt }).eq('id', id)
+  if (error) throw new Error('표시 실패: ' + error.message)
+}
+async function fixVbrOne(s) {
+  const work = await fs.mkdtemp(path.join(os.tmpdir(), 'cbr-'))
+  try {
+    const { data: blob, error } = await sb.storage.from('scores').download(s.mp3_path)
+    if (error || !blob) throw new Error('받기 실패: ' + (error?.message ?? '빈 파일'))
+    const buf = Buffer.from(await blob.arrayBuffer())
+    if (buf.length < 2000) throw new Error('파일이 너무 작음')
+    if (mp3Kind(buf) === 'cbr') { await markFmt(s.id, 'cbr'); return '이미 CBR' }
+    await fs.writeFile(path.join(work, 'in.mp3'), buf)
+    await run('lame', ['--quiet', '--decode', 'in.mp3', 'a.wav'], { cwd: work, timeout: 600000 })
+    await run('lame', ['--quiet', '--cbr', '-b', FIX_KBPS, 'a.wav', 'out.mp3'], { cwd: work, timeout: 1800000 })
+    const out = await fs.readFile(path.join(work, 'out.mp3'))
+    if (mp3Kind(out) !== 'cbr') throw new Error('만든 파일이 CBR이 아님')
+    if (vbrVerified < 20 || vbrCount % 25 === 0) {
+      await run('lame', ['--quiet', '--decode', 'out.mp3', 'b.wav'], { cwd: work, timeout: 600000 })
+      const chk = await wavShift(path.join(work, 'a.wav'), path.join(work, 'b.wav'))
+      if (chk.ok === false) throw new Error('박자 확인 실패: ' + chk.why)
+      if (chk.ok === null && vbrVerified < 5) throw new Error('박자 확인 못 함: ' + chk.why)
+      if (chk.ok) vbrVerified++
+    }
+    const { data: now } = await sb.from('scores').select('convert_status, converted_at, mp3_path, mp3_fmt').eq('id', s.id).maybeSingle()
+    if (!now || now.convert_status !== 'done' || now.mp3_path !== s.mp3_path || now.mp3_fmt || !sameTime(now.converted_at, s.converted_at)) return '그사이 바뀜(건너뜀)'
+    const { error: e2 } = await sb.storage.from('scores').upload(s.mp3_path, out, { contentType: 'audio/mpeg', upsert: true })
+    if (e2) throw new Error('올리기 실패: ' + e2.message)
+    await markFmt(s.id, 'cbr')
+    return `바꿈 ${(buf.length / 1e6).toFixed(1)}→${(out.length / 1e6).toFixed(1)}MB`
+  } finally { await fs.rm(work, { recursive: true, force: true }) }
+}
+async function fixVbrSome() {
+  if (!FIX_VBR || vbrStop || Date.now() < vbrWaitUntil) return false
+  if (vbrQueue.length < FIX_PAR) {
+    const { data, error } = await sb.rpc('convert_next_vbr', { p_n: Math.max(20, FIX_PAR * 4) })
+    if (error) { log('CBR 바꾸기: 차례 조회 실패', error.message); vbrWaitUntil = Date.now() + 10 * 60000; return false }
+    const have = new Set(vbrQueue.map((x) => x.id))
+    for (const r of data ?? []) if (!have.has(r.id)) vbrQueue.push(r)
+    if (!vbrQueue.length) { log(`CBR 바꾸기: 남은 것 없음(이번에 ${vbrCount}개)`); vbrWaitUntil = Date.now() + 6 * 3600000; return false }
+  }
+  const batch = vbrQueue.splice(0, FIX_PAR)
+  await Promise.all(batch.map(async (s) => {
+    const t0 = Date.now()
+    const seen = (vbrSeen.get(s.id) ?? 0) + 1
+    vbrSeen.set(s.id, seen)
+    try {
+      if (seen > 3) throw new Error('같은 악보가 계속 돌아옴')
+      const r = await fixVbrOne(s)
+      vbrFailRun = 0; vbrCount++; vbrSecs += (Date.now() - t0) / 1000
+      log('CBR 바꾸기', s.id, r, `${Math.round((Date.now() - t0) / 1000)}초`, `(이번에 ${vbrCount}개 · 평균 ${(vbrSecs / vbrCount).toFixed(1)}초 · 동시에 ${FIX_PAR})`)
+    } catch (e) {
+      vbrFailRun++
+      const why = String(e.message).split('\n')[0].slice(0, 150)
+      log('CBR 바꾸기 실패', s.id, why)
+      await sb.from('scores').update({ mp3_fmt: 'fail:' + why }).eq('id', s.id).then(() => {}, () => {})
+    }
+  }))
+  if (vbrFailRun >= 5) { vbrStop = true; log('CBR 바꾸기: 연속 실패 → 멈춤(원인을 고친 뒤 서비스를 다시 시작하면 이어서 함. 실패 표시는 mp3_fmt를 null로 되돌려야 다시 잡음)') }
+  return !vbrStop
+}
+
 // 줄 서기: 새로 올라온 악보의 1단계를 항상 먼저. 2단계(소리)는 1단계 줄이 비었을 때 하나씩.
 const later = []
 let busy = false
 async function tick() {
   if (busy) return
   busy = true
+  let again = false
   try {
     const seen = new Set() // 이번 차례에 이미 손댄 악보는 다시 잡지 않음 (무한 반복 방지)
     for (;;) {
@@ -495,11 +574,13 @@ async function tick() {
       }
       if (!(data ?? []).length && await promoteHold()) continue
       const job = later.shift()
-      if (!job) break
+      // 할 일이 없으면 기존 VBR MP3를 CBR로(한 묶음) — 끝나면 이 차례를 마치고 바로 다음 차례(새로 올라온 악보를 항상 먼저 보게)
+      if (!job) { again = await fixVbrSome(); break }
       if (job.extras) await phaseExtras(job)
       else await phase2(job)
     }
-  } finally { busy = false }
+  } catch (e) { log('차례 오류', e.message) } finally { busy = false }
+  if (again) setImmediate(tick)
 }
 
 // 서버가 2단계 도중에 재시작됐던 악보(페이지는 있는데 소리·오류 기록이 없음)를 다시 줄에 세움
@@ -540,5 +621,5 @@ async function wakeStems() {
 }
 setInterval(() => { wakeStems().catch(() => {}) }, 30000)
 
-log('변환 서버 시작, MuseScore:', MSCORE)
+log('변환 서버 시작, MuseScore:', MSCORE, FIX_VBR ? `· CBR 바꾸기 켜짐(동시에 ${FIX_PAR}, ${FIX_KBPS}k)` : '')
 recover().catch(e => log('복구 확인 실패', e.message)).finally(() => { tick(); setInterval(tick, INTERVAL) })
