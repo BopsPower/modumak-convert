@@ -338,13 +338,15 @@ async function midiToMp3Modu(work) {
   // 6분 곡이 2코어에서 약 1.5~5분 — 넉넉히 30분
   // 스템 앞 1초 무음(--stems-lead 1): 사이트 믹서가 소리를 끈 채 먼저 돌려 악기끼리 맞춘 뒤 켬 — 곡 맨 앞에서도(대표 12/14 시작 싱크)
   const { stdout } = await run(MODU_RENDER, ['--config', MODU_RENDER_CFG, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems', '--stems-lead', '1'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
-  await run('lame', ['--quiet', '-V', '4', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
+  // 고정 비트레이트(CBR)로 — 가변(VBR, -V)이면 브라우저가 중간으로 옮길 때 자리를 어림짐작해서 실제 소리가 최대 1~2초 어긋남
+  // (2026-12-14 대표 "재생을 처음 시작하는 음들의 싱크가 안맞고, 악보 역시 싱크를 따라가지 못하는" → 재 보니 VBR −678~+171ms·악기마다 다름, CBR 0~27ms)
+  await run('lame', ['--quiet', '--cbr', '-b', '160', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
   await fs.rm(path.join(work, 'score.wav'), { force: true })
   const stems = []
   for (const g of ['vocal', 'guitar', 'bass', 'drums', 'keys']) {
     const w = path.join(work, 'stems', `${g}.wav`)
     if (!(await exists(w))) continue
-    await run('lame', ['--quiet', '-V', '5', w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 300000 })
+    await run('lame', ['--quiet', '--cbr', '-b', '128', w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 300000 }) // 스템은 모두 같은 비트레이트(같은 프레임 자리 → 옮겨도 서로 같음)
     await fs.rm(w, { force: true })
     stems.push(g)
   }
@@ -354,7 +356,7 @@ async function midiToMp3Modu(work) {
 }
 async function midiToMp3(work) {
   await run('fluidsynth', ['-ni', '-g', '0.8', '-r', '44100', '-F', 'score.wav', SF2, 'score.mid'], { cwd: work, timeout: 300000, maxBuffer: 8 * 1024 * 1024 })
-  await run('lame', ['--quiet', '-V', '5', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
+  await run('lame', ['--quiet', '--cbr', '-b', '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 }) // CBR: 위 midiToMp3Modu 설명 참고(VBR은 중간 재생이 어긋남)
   await fs.rm(path.join(work, 'score.wav'), { force: true })
 }
 
