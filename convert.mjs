@@ -325,6 +325,32 @@ async function hasFluid() {
   try { await run('which', ['fluidsynth']); await run('which', ['lame']); await fs.access(SF2); return true } catch { return false }
 }
 let FLUID = null
+
+// 새 렌더러(2026-12-14, 대표 12/13 "실제 악기 녹음 소리로 … juce로 만들어서 우리 서버에서" · 12/14 "m3으로 그리고 가자")
+// - modu-lms 저장소 tools/modu-render: JUCE + sfizz, 공개 녹음(CC0·CC BY) 악기. 같은 MIDI라 마디 시각(mpos)과 박자가 같음
+// - 전체 score.mp3 + 악기 종류별 stems/<vocal|guitar|bass|drums|keys>.mp3(합치면 전체와 같음) → 곡 화면 믹서(M 뮤트·S 솔로)
+// - 설치돼 있을 때만(MODU_RENDER 파일이 있을 때) 씀. 실패하면 FluidSynth로
+const MODU_RENDER = process.env.MODU_RENDER || '/opt/modu-render/modu_render'
+const MODU_RENDER_CFG = process.env.MODU_RENDER_CFG || '/opt/modu-render/configs/auto-site.json'
+let MODU = null
+async function hasModu() { try { await fs.access(MODU_RENDER); await fs.access(MODU_RENDER_CFG); await run('which', ['lame']); return true } catch { return false } }
+async function midiToMp3Modu(work) {
+  // 6분 곡이 2코어에서 약 1.5~5분 — 넉넉히 30분
+  const { stdout } = await run(MODU_RENDER, ['--config', MODU_RENDER_CFG, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
+  await run('lame', ['--quiet', '-V', '4', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
+  await fs.rm(path.join(work, 'score.wav'), { force: true })
+  const stems = []
+  for (const g of ['vocal', 'guitar', 'bass', 'drums', 'keys']) {
+    const w = path.join(work, 'stems', `${g}.wav`)
+    if (!(await exists(w))) continue
+    await run('lame', ['--quiet', '-V', '5', w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 300000 })
+    await fs.rm(w, { force: true })
+    stems.push(g)
+  }
+  let rep = null
+  try { rep = JSON.parse(stdout.slice(stdout.indexOf('{'))) } catch { /* 요약 없음 */ }
+  return { stems, rep }
+}
 async function midiToMp3(work) {
   await run('fluidsynth', ['-ni', '-g', '0.8', '-r', '44100', '-F', 'score.wav', SF2, 'score.mid'], { cwd: work, timeout: 300000, maxBuffer: 8 * 1024 * 1024 })
   await run('lame', ['--quiet', '-V', '5', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
@@ -349,8 +375,13 @@ async function phaseAudio(score) {
     const base = `out/${id}`
     const t0 = Date.now()
     if (FLUID === null) { FLUID = await hasFluid(); log('소리 만들기 방식', FLUID ? 'FluidSynth(MIDI → MP3)' : 'MuseScore MP3') }
-    const errors = await exportAll(inName, FLUID ? ['score.mpos', 'score.mid'] : ['score.mpos', 'score.mp3'], work)
-    if (FLUID && (await exists(path.join(work, 'score.mid')))) {
+    if (MODU === null) { MODU = await hasModu(); log('새 렌더러', MODU ? `켜짐(${MODU_RENDER})` : '없음 — FluidSynth') }
+    const errors = await exportAll(inName, FLUID || MODU ? ['score.mpos', 'score.mid'] : ['score.mpos', 'score.mp3'], work)
+    let stems = []
+    if (MODU && (await exists(path.join(work, 'score.mid')))) {
+      try { ({ stems } = await midiToMp3Modu(work)) } catch (e) { errors.push('modu-render: ' + String(e.message).split('\n')[0]); stems = [] }
+    }
+    if (!(await exists(path.join(work, 'score.mp3'))) && FLUID && (await exists(path.join(work, 'score.mid')))) {
       try { await midiToMp3(work) } catch (e) { errors.push('fluidsynth: ' + String(e.message).split('\n')[0]) }
     }
     if (!(await exists(path.join(work, 'score.mp3')))) {
@@ -362,6 +393,12 @@ async function phaseAudio(score) {
     if (files.includes('score.mid')) { await upload(`${base}/score.mid`, path.join(work, 'score.mid'), 'audio/midi') }
     await upload(`${base}/score.mp3`, path.join(work, 'score.mp3'), 'audio/mpeg')
     const patch = { convert_status: 'done', convert_error: null, mp3_path: `${base}/score.mp3`, converted_at: new Date().toISOString() }
+    // 믹서용 악기 종류별 소리(SQL 155: scores.stems, 학생 읽기 out/<id>/stems/<묶음>.mp3)
+    const upStems = []
+    for (const g of stems) {
+      try { await upload(`${base}/stems/${g}.mp3`, path.join(work, 'stems', `${g}.mp3`), 'audio/mpeg'); upStems.push(g) } catch (e) { errors.push(`stems/${g}: ` + e.message) }
+    }
+    patch.stems = upStems.length ? upStems : null
     if (files.includes('score.mid')) patch.midi_path = `${base}/score.mid`
     if (files.includes('score.mpos')) {
       try {
