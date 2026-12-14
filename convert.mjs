@@ -676,16 +676,18 @@ async function resoundOne(s) {
     const midi = Buffer.from(await blob.arrayBuffer())
     await fs.writeFile(path.join(work, 'score.mid'), midi)
     // 악기·톤 고르기 규칙(convert_ctl 'inst_rules')이 켜져 있으면 그것으로, 아니면 렌더러 자동 배정(소리 번호·이름)으로
-    let cfg = MODU_RENDER_CFG, picked = null
+    let cfg = MODU_RENDER_CFG, picked = null, quiet = []
     const rules = await instRules()
     if (rules?.on) {
       const info = midiInfo(midi)
       if (!info) throw new Error('MIDI를 읽지 못함')
-      const { instruments, ...plan } = instPlan(info, (await scoreCtx([s.id])).get(s.id), rules, await moduPresets())
+      const { instruments, silent, ...plan } = instPlan(info, (await scoreCtx([s.id])).get(s.id), rules, await moduPresets())
+      quiet = silent ?? []
       await sb.from('score_midi_info').upsert({ score_id: s.id, info, plan, plan_at: new Date().toISOString() })
       if (plan.verdict !== 'ok') { await markSnd(s.id, plan.verdict); return plan.verdict }
       const base = JSON.parse(await fs.readFile(MODU_RENDER_CFG, 'utf8'))
       cfg = path.join(work, 'config.json')
+      delete base.auto // 채널은 모두 위에서 정함(자동 배정이 켜져 있으면 쌍둥이 채널까지 소리 냄)
       await fs.writeFile(cfg, JSON.stringify({ ...base, presets: path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), instruments }))
       picked = Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(',')
     } else {
@@ -695,7 +697,7 @@ async function resoundOne(s) {
     const oldSec = await oldSeconds(s.mp3_path)
     const { stems, rep } = await midiToMp3Modu(work, cfg)
     if (!rep || !(rep.seconds > 1)) throw new Error('렌더 요약 없음')
-    const skipped = Object.keys(rep.skippedChannels ?? {})
+    const skipped = Object.keys(rep.skippedChannels ?? {}).filter((c) => !quiet.includes(Number(c)))
     if (skipped.length) throw new Error('소리를 못 낸 채널: ' + skipped.join(','))
     const mp3 = await fs.readFile(path.join(work, 'score.mp3'))
     if (mp3Kind(mp3) !== 'cbr') throw new Error('만든 파일이 CBR이 아님')
@@ -910,18 +912,18 @@ setInterval(() => { surveySome().catch((e) => log('훑어보기 오류', e.messa
 //   kinds: 위에서부터 처음 맞는 규칙의 kind (keep = 이 악보는 예전 소리 그대로 · @prog = 소리 번호를 믿음)
 //   tones[kind]: 위에서부터 처음 맞는 규칙의 preset, 없으면 defaults[kind]
 //   조건(모두 선택, 함께 맞아야 함): name·notName(정규식, 대소문자 무시) · cat(곡·강의 분류 중 하나) · genre · notGenre ·
-//     progMin/Max · avgMin/Max · loMin/Max · hiMin/Max · polyMin/Max · nMin/Max · sameMin/Max(같은 종류 채널 수) · chansMin/Max(드럼 뺀 채널 수)
+//     progMin/Max · avgMin/Max · loMin/Max · hiMin/Max · polyMin/Max · nMin/Max · sameMin/Max(같은 종류 채널 수) · othersMin/Max(다른 종류 채널 수, 톤 규칙에서만) · chansMin/Max(드럼·쌍둥이 뺀 채널 수) · drumsMin/Max(드럼 있으면 1)
 //   고르는 순서: first 표시 규칙 → 이름 규칙(이름 앞 12자 — 이름이 깨져 뒤에 다른 악기 글자가 붙은 악보가 있음) → 이름 규칙(전체 이름) → 이름 조건 없는 규칙.
 const rxCache = new Map()
 // 규칙의 정규식에는 역슬래시를 쓰지 않음(SQL·JSON에 옮길 때 깨지기 쉬움): 낱말 경계는 < 와 > 로 적음 — '<gt>' = 낱말 gt
 const rx = (p) => { let r = rxCache.get(p); if (!r) { r = new RegExp(String(p).replace(/[<>]/g, '\\b'), 'iu'); rxCache.set(p, r) } return r }
 function ruleHit(r, f, name) {
   if (r.name != null && !rx(r.name).test(name)) return false
-  if (r.notName != null && rx(r.notName).test(name)) return false
+  if (r.notName != null && rx(r.notName).test(f.name)) return false // 빼는 조건은 늘 전체 이름으로
   if (r.cat && !r.cat.some((c) => f.cats.includes(c))) return false
   if (r.genre && !r.genre.some((g) => f.genres.includes(g))) return false
   if (r.notGenre && r.notGenre.some((g) => f.genres.includes(g))) return false
-  for (const k of ['prog', 'avg', 'lo', 'hi', 'poly', 'n', 'same', 'chans']) {
+  for (const k of ['prog', 'avg', 'lo', 'hi', 'poly', 'n', 'same', 'others', 'chans', 'drums']) {
     if (r[k + 'Max'] != null && !(f[k] <= r[k + 'Max'])) return false
     if (r[k + 'Min'] != null && !(f[k] >= r[k + 'Min'])) return false
   }
@@ -942,17 +944,35 @@ function instPlan(info, ctx, rules, presets) {
   const own = [...new Set([...(ctx?.cats ?? []), ...(ctx?.course_cats ?? [])])]
   const cats = own.length ? own : (ctx?.root_cats ?? [])
   const genres = ctx?.genres ?? []
-  const chans = Object.entries(info?.ch ?? {}).map(([c, v]) => ({ ch: Number(c), name: String(v.name ?? '').trim(), prog: v.prog ?? 0, n: v.n, lo: v.lo, hi: v.hi, avg: v.avg, poly: v.poly, cats, genres })).sort((a, b) => a.ch - b.ch)
+  const chans = Object.entries(info?.ch ?? {}).map(([c, v]) => ({ ch: Number(c), name: String(v.name ?? '').trim(), track: v.track ?? 0, prog: v.prog ?? 0, n: v.n, lo: v.lo, hi: v.hi, avg: v.avg, poly: v.poly, cats, genres })).sort((a, b) => a.ch - b.ch)
   const out = { v: rules.version ?? 0, cats, genres, ch: {} }
   if (!chans.length) return { ...out, verdict: 'keep:empty' }
-  const pitched = chans.filter((c) => c.ch !== 10)
+  const hasDrums = chans.some((c) => c.ch === 10)
+  let pitched = chans.filter((c) => c.ch !== 10)
+  // 쌍둥이 채널: 오선과 TAB이 서로 다른 채널에 같은 음으로 들어 있는 악보가 많음(5천여 개) → 하나만 소리 냄(안 그러면 모든 음이 두 번 울림)
+  //  ① 이름·음 수·음역이 모두 같음 ② 이름이 같고 바로 옆 트랙이며 음 수가 10% 안, 음역이 같음(붙임줄 등으로 음 수만 조금 다른 TAB)
+  const twin = new Map()
+  const near = (a, b) => a.name === b.name && Math.abs(a.track - b.track) === 1 && Math.abs(a.n - b.n) * 10 <= Math.max(a.n, b.n)
+  for (let i = 0; i < pitched.length; i++) for (let j = i + 1; j < pitched.length; j++) {
+    const a = pitched[i], b = pitched[j]
+    if (twin.has(a.ch) || twin.has(b.ch) || a.name !== b.name) continue
+    if ((a.n === b.n && a.lo === b.lo && a.hi === b.hi && a.avg === b.avg) || (near(a, b) && a.lo === b.lo && a.hi === b.hi)) twin.set(b.ch, a.ch)
+  }
+  pitched = pitched.filter((c) => !twin.has(c.ch))
   for (const f of pitched) {
-    f.chans = pitched.length
+    f.chans = pitched.length; f.drums = hasDrums ? 1 : 0
     const k = pickRule(rules.kinds, f)
     f.kind = k?.kind ?? rules.defaultKind ?? 'keys'
     f.why = k?.id ?? 'default'
   }
-  for (const f of pitched) f.same = pitched.filter((x) => x.kind === f.kind).length
+  //  ③ 베이스: 이름이 같고 바로 옆 트랙, 음 수가 10% 안인데 음역만 다름(TAB 쪽을 옥타브 옮겨 적은 악보) → 낮은 쪽이 실제 소리
+  for (let i = 0; i < pitched.length; i++) for (let j = i + 1; j < pitched.length; j++) {
+    const a = pitched[i], b = pitched[j]
+    if (twin.has(a.ch) || twin.has(b.ch) || a.kind !== 'bass' || b.kind !== 'bass' || !near(a, b)) continue
+    if (a.avg <= b.avg) twin.set(b.ch, a.ch); else twin.set(a.ch, b.ch)
+  }
+  pitched = pitched.filter((c) => !twin.has(c.ch))
+  for (const f of pitched) { f.chans = pitched.length; f.same = pitched.filter((x) => x.kind === f.kind).length; f.others = f.chans - f.same }
   let keep = null
   for (const f of pitched) {
     if (f.kind === 'keep') { keep ??= 'keep:' + f.why; f.preset = '-'; continue }
@@ -968,10 +988,11 @@ function instPlan(info, ctx, rules, presets) {
     f.why += '/' + (t?.id ?? 'default')
     if (presets && !presets[f.preset]) { keep ??= 'keep:nopreset-' + f.preset }
   }
-  for (const f of chans) out.ch[f.ch] = f.ch === 10 ? 'drums' : `${f.preset} [${f.why}] ${f.name.slice(0, 24)}`
+  const drumPreset = rules.defaults?.drums ?? 'drums-rock'
+  for (const f of chans) out.ch[f.ch] = f.ch === 10 ? drumPreset : twin.has(f.ch) ? `= ${twin.get(f.ch)} [twin] ${f.name.slice(0, 24)}` : `${f.preset} [${f.why}] ${f.name.slice(0, 24)}`
   if (keep) return { ...out, verdict: keep }
-  if (!chans.some((f) => f.ch === 10 || f.preset !== 'guide-vocal')) return { ...out, verdict: 'keep:vocal-only' }
-  // 렌더러에 넘길 악기 목록(드럼 채널 10은 렌더러 자동 배정에 맡김). 자리(pan)는 렌더러 자동 배정과 같은 방식:
+  if (!hasDrums && !pitched.some((f) => f.preset !== 'guide-vocal')) return { ...out, verdict: 'keep:vocal-only' }
+  // 렌더러에 넘길 악기 목록 — 채널을 모두 여기서 정함(렌더러 자동 배정은 끔 → 쌍둥이 채널은 소리 안 남). 자리(pan)는 렌더러 자동 배정과 같은 방식:
   // 첫 기타가 겹쳐 치는(double) 톤이면 좌우 두 벌, 그 뒤 기타는 좌우 번갈아, 패드·스트링은 살짝 좌우
   const instruments = []
   let guitarSeen = 0, padSeen = 0
@@ -988,7 +1009,8 @@ function instPlan(info, ctx, rules, presets) {
     }
     if (isG) guitarSeen++
   }
-  return { ...out, verdict: 'ok', instruments }
+  if (hasDrums) instruments.push({ name: `10-${drumPreset}`, preset: drumPreset, channels: [10] })
+  return { ...out, verdict: 'ok', instruments, silent: [...twin.keys()] }
 }
 let rulesCache = { at: 0, v: null }, presetsCache = null
 async function instRules() {
@@ -1029,7 +1051,7 @@ async function planSome() {
       }
       const ctx = await scoreCtx(data.map((r) => r.id))
       const at = new Date().toISOString()
-      const rows = data.map((r) => { const p = instPlan(r.info, ctx.get(r.id), rules, presets); delete p.instruments; return { score_id: r.id, info: r.info, plan: p, plan_at: at } })
+      const rows = data.map((r) => { const p = instPlan(r.info, ctx.get(r.id), rules, presets); delete p.instruments; delete p.silent; return { score_id: r.id, info: r.info, plan: p, plan_at: at } })
       const { error: e2 } = await sb.from('score_midi_info').upsert(rows)
       if (e2) { log('미리 보기: 저장 실패', e2.message); return }
       total += rows.length
