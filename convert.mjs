@@ -665,7 +665,9 @@ async function oldSeconds(mp3Path) {
   try {
     const { data } = await sb.storage.from('scores').list(path.posix.dirname(mp3Path), { limit: 100 })
     const size = (data ?? []).find((x) => x.name === path.posix.basename(mp3Path))?.metadata?.size
-    return size ? size / 16000 : null
+    // 믹서용 소리 폴더(stems)가 있으면 새 렌더러가 160k로 만든 전체 소리(1초에 20,000바이트) — 다시 만들 때 길이를 잘못 재지 않게
+    const multi = (data ?? []).some((x) => x.name === 'stems')
+    return size ? size / (multi ? 20000 : 16000) : null
   } catch { return null }
 }
 async function resoundOne(s) {
@@ -948,8 +950,10 @@ function instPlan(info, ctx, rules, presets) {
   const chans = Object.entries(info?.ch ?? {}).map(([c, v]) => ({ ch: Number(c), name: String(v.name ?? '').trim(), track: v.track ?? 0, prog: v.prog ?? 0, n: v.n, lo: v.lo, hi: v.hi, avg: v.avg, poly: v.poly, cats, genres })).sort((a, b) => a.ch - b.ch)
   const out = { v: rules.version ?? 0, cats, genres, ch: {} }
   if (!chans.length) return { ...out, verdict: 'keep:empty' }
-  const hasDrums = chans.some((c) => c.ch === 10)
-  let pitched = chans.filter((c) => c.ch !== 10)
+  // 채널 10은 드럼. 다만 이름이 분명히 다른 악기면(채널 10에 피아노가 들어 있는 악보가 드물게 있음) 드럼으로 치지 않음 — rules.notDrums
+  const isDrum = (c) => c.ch === 10 && !(rules.notDrums && rx(rules.notDrums).test(c.name))
+  const hasDrums = chans.some(isDrum)
+  let pitched = chans.filter((c) => !isDrum(c))
   // 쌍둥이 채널: 오선과 TAB이 서로 다른 채널에 같은 음으로 들어 있는 악보가 많음(5천여 개) → 하나만 소리 냄(안 그러면 모든 음이 두 번 울림)
   //  ① 이름·음 수·음역이 모두 같음 ② 이름이 같고 바로 옆 트랙이며 음 수가 10% 안, 음역이 같음(붙임줄 등으로 음 수만 조금 다른 TAB)
   const twin = new Map()
@@ -995,7 +999,7 @@ function instPlan(info, ctx, rules, presets) {
     if (presets && !presets[f.preset]) { keep ??= 'keep:nopreset-' + f.preset }
   }
   const drumPreset = rules.defaults?.drums ?? 'drums-rock'
-  for (const f of chans) out.ch[f.ch] = f.ch === 10 ? drumPreset : twin.has(f.ch) ? `= ${twin.get(f.ch)} [twin] ${f.name.slice(0, 24)}` : `${f.preset} [${f.why}] ${f.name.slice(0, 24)}`
+  for (const f of chans) out.ch[f.ch] = isDrum(f) ? drumPreset : twin.has(f.ch) ? `= ${twin.get(f.ch)} [twin] ${f.name.slice(0, 24)}` : `${f.preset} [${f.why}] ${f.name.slice(0, 24)}`
   if (keep) return { ...out, verdict: keep }
   if (!hasDrums && !pitched.some((f) => f.preset !== 'guide-vocal')) return { ...out, verdict: 'keep:vocal-only' }
   // 렌더러에 넘길 악기 목록 — 채널을 모두 여기서 정함(렌더러 자동 배정은 끔 → 쌍둥이 채널은 소리 안 남). 자리(pan)는 렌더러 자동 배정과 같은 방식:
