@@ -617,14 +617,14 @@ async function ensureRender() {
   if (process.env.RENDER_AUTO === '0') return
   let cur = ''
   try { cur = (await fs.readFile(path.join(RENDER_DIR, 'VERSION'), 'utf8')).trim() } catch { /* 아직 없음 */ }
-  if (cur === RENDER_VER) { await setStatus({ ver: cur, state: 'ready' }); return }
+  if (cur === RENDER_VER) { await setStatus({ ver: cur, state: 'ready', error: null }); return }
   renderInstalling = true
   const logFile = '/var/log/modu-render-install.log'
   // 단계 표시(==)와 경고(!!) 줄은 따로 모아 앞에 붙임 — 끝부분만 보면 앞에서 난 경고(apt 실패 등)를 놓침
   const tailLog = async () => { try { const t = await fs.readFile(logFile, 'utf8'); const marks = t.split('\n').filter((l) => /^(==|!!)/.test(l)).join('\n').slice(-900); return marks + '\n…\n' + t.slice(-1500) } catch { return '' } }
   try {
     log('새 렌더러 설치 시작', RENDER_VER, cur ? `(지금 ${cur})` : '(처음)')
-    await setStatus({ ver: cur || null, want: RENDER_VER, state: 'installing', log: '' })
+    await setStatus({ ver: cur || null, want: RENDER_VER, state: 'installing', log: '', error: null })
     const { data: blob, error } = await sb.storage.from('scores').download(`render/modu-render-${RENDER_VER}.tgz`)
     if (error || !blob) throw new Error('소스 묶음 받기 실패: ' + (error?.message ?? '빈 파일'))
     const src = path.join(RENDER_DIR, 'src', 'modu-render')
@@ -798,6 +798,95 @@ async function tick() {
   } catch (e) { log('차례 오류', e.message) } finally { busy = false }
   if (again) setImmediate(tick)
 }
+
+// ── 악보 MIDI 훑어보기 (2026-12-14) ──
+// 기타·베이스·밴드 악보의 MIDI는 소리 번호가 전부 0(피아노)이라, 새 소리로 바꿀 때 악기·톤을 파트 이름·음역·곡 분류로 골라야 함
+// (대표 12/14 "오늘 새로 만든 소리를 다 바꾸는 작업"). 기준을 정하려고 먼저 모든 악보의 채널별 이름·소리 번호·음 수·음역·동시 발음 수를
+// score_midi_info 표에 모음(modu-lms supabase/159). 켜기: convert_ctl 'survey' = {"on": true}. 소리·파일은 건드리지 않음(읽기만).
+function midiInfo(m) {
+  if (m.length < 22 || m.toString('latin1', 0, 4) !== 'MThd') return null
+  const ntr = m.readUInt16BE(10), div = m.readUInt16BE(12)
+  let p = 8 + m.readUInt32BE(4)
+  const ch = {}, prog = {}, tracks = []
+  const get = (c) => (ch[c] ??= { name: null, track: null, n: 0, lo: 127, hi: 0, poly: 0, sum: 0 })
+  for (let t = 0; t < ntr && p + 8 <= m.length; t++) {
+    if (m.toString('latin1', p, p + 4) !== 'MTrk') break
+    const len = m.readUInt32BE(p + 4)
+    let q = p + 8
+    const end = Math.min(m.length, q + len)
+    let rs = 0, nm = '', notes = 0, muted = false
+    const now = {} // 채널별 지금 울리는 음 수
+    const vlq = () => { let v = 0, b; do { b = m[q++]; v = (v << 7) | (b & 127) } while ((b & 128) && q < end); return v }
+    while (q < end) {
+      vlq()
+      let st = m[q]
+      if (st & 128) { q++; if (st < 0xf0) rs = st } else st = rs
+      if (st === 0xff) { const ty = m[q++]; const l = vlq(); if (ty === 3) nm = m.toString('utf8', q, Math.min(end, q + l)).slice(0, 60); q += l }
+      else if (st === 0xf0 || st === 0xf7) { const l = vlq(); q += l }
+      else if (st < 0x80) break // 깨진 트랙
+      else {
+        const hi = st & 0xf0, c = (st & 15) + 1
+        if (hi === 0xc0) { if (!(c in prog)) prog[c] = m[q]; q += 1 }
+        else if (hi === 0xd0) q += 1
+        else {
+          const a = m[q], b = m[q + 1]
+          if (hi === 0x90 && b > 0) {
+            notes++
+            if (!muted) { // 소리 끈 쌍둥이 트랙의 음은 세지 않음
+              const o = get(c)
+              if (o.name == null) { o.name = nm; o.track = t }
+              o.n++; o.sum += a; if (a < o.lo) o.lo = a; if (a > o.hi) o.hi = a
+              now[c] = (now[c] ?? 0) + 1; if (now[c] > o.poly) o.poly = now[c]
+            }
+          } else if (hi === 0x80 || hi === 0x90) { if (now[c] > 0) now[c]-- }
+          else if (hi === 0xb0 && a === 7 && notes === 0) muted = b === 0 // 첫 음 전 볼륨 0 = 뮤즈스코어 TAB 쌍둥이 트랙(렌더러가 건너뜀)
+          q += 2
+        }
+      }
+    }
+    tracks.push({ name: nm, notes, muted })
+    p = end
+  }
+  const out = {}
+  for (const [c, o] of Object.entries(ch)) out[c] = { name: o.name, track: o.track, prog: prog[c] ?? null, n: o.n, lo: o.lo, hi: o.hi, avg: Math.round(o.sum / o.n), poly: o.poly }
+  return { ntr, div, ch: out, tracks: tracks.slice(0, 40) }
+}
+let surveyBusy = false
+async function surveySome() {
+  if (surveyBusy) return
+  surveyBusy = true
+  try {
+    const { data: c } = await sb.from('convert_ctl').select('value').eq('key', 'survey').maybeSingle()
+    if (!c?.value?.on) return
+    let total = 0
+    for (let round = 0; round < 60; round++) {
+      const { data, error } = await sb.rpc('convert_next_midi_info', { p_n: 300 })
+      if (error) { log('훑어보기: 목록 실패', error.message); return }
+      if (!data?.length) {
+        await sb.from('convert_ctl').upsert({ key: 'survey', value: { on: false, done: true, at: new Date().toISOString() }, updated_at: new Date().toISOString() })
+        log('훑어보기 끝', total)
+        return
+      }
+      const rows = []
+      let i = 0
+      await Promise.all(Array.from({ length: 12 }, async () => {
+        for (;;) {
+          const s = data[i++]
+          if (!s) return
+          try {
+            const { data: blob, error: e } = await sb.storage.from('scores').download(s.midi_path)
+            if (e || !blob) throw new Error(e?.message ?? '파일 없음')
+            rows.push({ score_id: s.id, info: midiInfo(Buffer.from(await blob.arrayBuffer())) ?? { error: 'MIDI 아님' } })
+          } catch (e) { rows.push({ score_id: s.id, info: { error: String(e.message).slice(0, 120) } }) }
+        }
+      }))
+      const { error: e2 } = await sb.from('score_midi_info').upsert(rows)
+      if (e2) { log('훑어보기: 저장 실패', e2.message); return }
+      total += rows.length
+    }
+  } finally { surveyBusy = false }
+}
+setInterval(() => { surveySome().catch((e) => log('훑어보기 오류', e.message)) }, 30000)
 
 // 서버가 2단계 도중에 재시작됐던 악보(페이지는 있는데 소리·오류 기록이 없음)를 다시 줄에 세움
 async function recover() {
