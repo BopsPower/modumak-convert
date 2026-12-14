@@ -710,7 +710,8 @@ async function resoundOne(s) {
     if (skipped.length) throw new Error('소리를 못 낸 채널: ' + skipped.join(','))
     const mp3 = await fs.readFile(path.join(work, 'score.mp3'))
     if (mp3Kind(mp3) !== 'cbr') throw new Error('만든 파일이 CBR이 아님')
-    if (oldSec && (rep.seconds < oldSec - 8 || rep.seconds > oldSec * 1.3 + 45)) throw new Error(`길이가 다름: 예전 ${oldSec.toFixed(1)}초 · 새 ${rep.seconds.toFixed(1)}초`)
+    // 새 소리는 'MIDI 끝'까지는 반드시 나옴(렌더러가 보장). 예전 소리(FluidSynth)는 끝에 여운·빈 마디가 더 붙어 12~20초 긴 악보가 있어(피아노 4,000개 중 2개) 아래쪽은 10%까지 봐 줌
+    if (oldSec && (rep.seconds < oldSec * 0.9 - 8 || rep.seconds > oldSec * 1.3 + 45)) throw new Error(`길이가 다름: 예전 ${oldSec.toFixed(1)}초 · 새 ${rep.seconds.toFixed(1)}초`)
     const { data: now } = await sb.from('scores').select('convert_status, converted_at, mp3_path, snd').eq('id', s.id).maybeSingle()
     if (!now || now.convert_status !== 'done' || now.mp3_path !== s.mp3_path || !sameTime(now.converted_at, s.converted_at) || (now.snd && now.snd !== 'want')) return '그사이 바뀜(건너뜀)'
     // 믹서용 소리 먼저 → 전체 소리 → 표시(중간에 끊겨도 전체 소리와 표시는 짝이 맞음)
