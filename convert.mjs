@@ -360,10 +360,10 @@ function moduVerdict(auto) {
   if (!rows.some((r) => r.preset !== 'guide-vocal')) return { ok: false, why: 'vocal-only' }
   return { ok: true, rows }
 }
-async function midiToMp3Modu(work) {
+async function midiToMp3Modu(work, cfg = MODU_RENDER_CFG) {
   // 6분 곡이 2코어에서 약 1.5~5분 — 넉넉히 30분
   // 스템 앞 1초 무음(--stems-lead 1): 사이트 믹서가 소리를 끈 채 먼저 돌려 악기끼리 맞춘 뒤 켬 — 곡 맨 앞에서도(대표 12/14 시작 싱크)
-  const { stdout } = await run(MODU_RENDER, ['--config', MODU_RENDER_CFG, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems', '--stems-lead', '1'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
+  const { stdout } = await run(MODU_RENDER, ['--config', cfg, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems', '--stems-lead', '1'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
   const groups = []
   for (const g of ['vocal', 'guitar', 'bass', 'drums', 'keys']) if (await exists(path.join(work, 'stems', `${g}.wav`))) groups.push(g)
   // 악기 종류가 둘 이상일 때만 믹서용 소리를 둠(하나뿐이면 전체 소리와 같은 파일 — 저장 공간만 씀). 전체 소리는 여럿이면 160k, 하나면 128k
@@ -673,11 +673,27 @@ async function resoundOne(s) {
   try {
     const { data: blob, error } = await sb.storage.from('scores').download(s.midi_path)
     if (error || !blob) throw new Error('MIDI 받기 실패: ' + (error?.message ?? '빈 파일'))
-    await fs.writeFile(path.join(work, 'score.mid'), Buffer.from(await blob.arrayBuffer()))
-    const v = moduVerdict(await moduPlan(work))
-    if (!v.ok) { await markSnd(s.id, 'keep:' + v.why); return 'keep:' + v.why }
+    const midi = Buffer.from(await blob.arrayBuffer())
+    await fs.writeFile(path.join(work, 'score.mid'), midi)
+    // 악기·톤 고르기 규칙(convert_ctl 'inst_rules')이 켜져 있으면 그것으로, 아니면 렌더러 자동 배정(소리 번호·이름)으로
+    let cfg = MODU_RENDER_CFG, picked = null
+    const rules = await instRules()
+    if (rules?.on) {
+      const info = midiInfo(midi)
+      if (!info) throw new Error('MIDI를 읽지 못함')
+      const { instruments, ...plan } = instPlan(info, (await scoreCtx([s.id])).get(s.id), rules, await moduPresets())
+      await sb.from('score_midi_info').upsert({ score_id: s.id, info, plan, plan_at: new Date().toISOString() })
+      if (plan.verdict !== 'ok') { await markSnd(s.id, plan.verdict); return plan.verdict }
+      const base = JSON.parse(await fs.readFile(MODU_RENDER_CFG, 'utf8'))
+      cfg = path.join(work, 'config.json')
+      await fs.writeFile(cfg, JSON.stringify({ ...base, presets: path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), instruments }))
+      picked = Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(',')
+    } else {
+      const v = moduVerdict(await moduPlan(work))
+      if (!v.ok) { await markSnd(s.id, 'keep:' + v.why); return 'keep:' + v.why }
+    }
     const oldSec = await oldSeconds(s.mp3_path)
-    const { stems, rep } = await midiToMp3Modu(work)
+    const { stems, rep } = await midiToMp3Modu(work, cfg)
     if (!rep || !(rep.seconds > 1)) throw new Error('렌더 요약 없음')
     const skipped = Object.keys(rep.skippedChannels ?? {})
     if (skipped.length) throw new Error('소리를 못 낸 채널: ' + skipped.join(','))
@@ -692,7 +708,7 @@ async function resoundOne(s) {
     const { error: e2 } = await sb.storage.from('scores').upload(s.mp3_path, mp3, { contentType: 'audio/mpeg', upsert: true })
     if (e2) throw new Error('올리기 실패: ' + e2.message)
     await markSnd(s.id, 'modu1', { stems: stems.length ? [...stems, 'lead1000'] : null, mp3_fmt: 'cbr' })
-    return `새 소리 ${rep.seconds.toFixed(0)}초 · ${(mp3.length / 1e6).toFixed(1)}MB${stems.length ? ' · 믹서 ' + stems.join('+') : ''} · ${Object.values(rep.auto ?? {}).map((x) => String(x).split(' ')[0]).join(',')}`
+    return `새 소리 ${rep.seconds.toFixed(0)}초 · ${(mp3.length / 1e6).toFixed(1)}MB${stems.length ? ' · 믹서 ' + stems.join('+') : ''} · ${picked ?? Object.values(rep.auto ?? {}).map((x) => String(x).split(' ')[0]).join(',')}`
   } finally { await fs.rm(work, { recursive: true, force: true }) }
 }
 // 작업 폴더: 메모리(/dev/shm)에 넉넉히 자리가 있으면 거기(큰 서버에서 디스크가 병목이 되지 않게), 아니면 디스크
@@ -887,6 +903,140 @@ async function surveySome() {
   } finally { surveyBusy = false }
 }
 setInterval(() => { surveySome().catch((e) => log('훑어보기 오류', e.message)) }, 30000)
+
+// ── 악기·톤 고르기 (2026-12-14) ──
+// 사이트 악보 MIDI는 소리 번호가 거의 다 0(피아노) → 채널마다 파트 이름·음역·곡 분류·장르로 악기 종류(kind)와 톤(preset)을 고름.
+// 규칙은 DB에 둠(convert_ctl 'inst_rules') — 서버를 다시 켜지 않고 다듬을 수 있게. 규칙 모양·지금 값: modu-lms supabase/160.
+//   kinds: 위에서부터 처음 맞는 규칙의 kind (keep = 이 악보는 예전 소리 그대로 · @prog = 소리 번호를 믿음)
+//   tones[kind]: 위에서부터 처음 맞는 규칙의 preset, 없으면 defaults[kind]
+//   조건(모두 선택, 함께 맞아야 함): name·notName(정규식, 대소문자 무시) · cat(곡·강의 분류 중 하나) · genre · notGenre ·
+//     progMin/Max · avgMin/Max · loMin/Max · hiMin/Max · polyMin/Max · nMin/Max · sameMin/Max(같은 종류 채널 수) · chansMin/Max(드럼 뺀 채널 수)
+//   고르는 순서: first 표시 규칙 → 이름 규칙(이름 앞 12자 — 이름이 깨져 뒤에 다른 악기 글자가 붙은 악보가 있음) → 이름 규칙(전체 이름) → 이름 조건 없는 규칙.
+const rxCache = new Map()
+// 규칙의 정규식에는 역슬래시를 쓰지 않음(SQL·JSON에 옮길 때 깨지기 쉬움): 낱말 경계는 < 와 > 로 적음 — '<gt>' = 낱말 gt
+const rx = (p) => { let r = rxCache.get(p); if (!r) { r = new RegExp(String(p).replace(/[<>]/g, '\\b'), 'iu'); rxCache.set(p, r) } return r }
+function ruleHit(r, f, name) {
+  if (r.name != null && !rx(r.name).test(name)) return false
+  if (r.notName != null && rx(r.notName).test(name)) return false
+  if (r.cat && !r.cat.some((c) => f.cats.includes(c))) return false
+  if (r.genre && !r.genre.some((g) => f.genres.includes(g))) return false
+  if (r.notGenre && r.notGenre.some((g) => f.genres.includes(g))) return false
+  for (const k of ['prog', 'avg', 'lo', 'hi', 'poly', 'n', 'same', 'chans']) {
+    if (r[k + 'Max'] != null && !(f[k] <= r[k + 'Max'])) return false
+    if (r[k + 'Min'] != null && !(f[k] >= r[k + 'Min'])) return false
+  }
+  return true
+}
+// 고르는 순서: ① first 표시가 있는 규칙(위에서부터) ② 이름 규칙을 이름 앞 12자로 ③ 이름 규칙을 전체 이름으로 ④ 이름 조건이 없는 규칙(위에서부터)
+const pickRule = (list, f) => {
+  const L = list ?? [], head = f.name.slice(0, 12)
+  return L.find((r) => r.first && ruleHit(r, f, f.name))
+    ?? L.find((r) => !r.first && r.name != null && ruleHit(r, f, head))
+    ?? (head === f.name ? null : L.find((r) => !r.first && r.name != null && ruleHit(r, f, f.name)))
+    ?? L.find((r) => !r.first && r.name == null && ruleHit(r, f, f.name))
+    ?? null
+}
+// 소리 번호(Program) → 소리 묶음. 실제 녹음·대표가 고른 합성 소리가 있는 번호만(moduVerdict와 같은 범위)
+const progFine = (p) => (p >= 0 && p <= 5) || p === 7 || (p >= 16 && p <= 20) || (p >= 24 && p <= 39) || (p >= 80 && p <= 103)
+function instPlan(info, ctx, rules, presets) {
+  const own = [...new Set([...(ctx?.cats ?? []), ...(ctx?.course_cats ?? [])])]
+  const cats = own.length ? own : (ctx?.root_cats ?? [])
+  const genres = ctx?.genres ?? []
+  const chans = Object.entries(info?.ch ?? {}).map(([c, v]) => ({ ch: Number(c), name: String(v.name ?? '').trim(), prog: v.prog ?? 0, n: v.n, lo: v.lo, hi: v.hi, avg: v.avg, poly: v.poly, cats, genres })).sort((a, b) => a.ch - b.ch)
+  const out = { v: rules.version ?? 0, cats, genres, ch: {} }
+  if (!chans.length) return { ...out, verdict: 'keep:empty' }
+  const pitched = chans.filter((c) => c.ch !== 10)
+  for (const f of pitched) {
+    f.chans = pitched.length
+    const k = pickRule(rules.kinds, f)
+    f.kind = k?.kind ?? rules.defaultKind ?? 'keys'
+    f.why = k?.id ?? 'default'
+  }
+  for (const f of pitched) f.same = pitched.filter((x) => x.kind === f.kind).length
+  let keep = null
+  for (const f of pitched) {
+    if (f.kind === 'keep') { keep ??= 'keep:' + f.why; f.preset = '-'; continue }
+    if (f.kind === '@prog') {
+      const r = (presets?.programs ?? []).find((x) => f.prog >= x.from && f.prog <= x.to)
+      if (!r || (r.preset !== 'guide-vocal' && !progFine(f.prog))) { keep ??= 'keep:prog' + f.prog; f.preset = '-'; continue }
+      f.preset = r.preset
+      f.kind = /^(bass|synth-bass)/.test(f.preset) ? 'bass' : /^guitar/.test(f.preset) ? 'guitar' : /vocal/.test(f.preset) ? 'vocal' : 'keys'
+      continue
+    }
+    const t = pickRule(rules.tones?.[f.kind], f)
+    f.preset = t?.preset ?? rules.defaults?.[f.kind] ?? 'piano'
+    f.why += '/' + (t?.id ?? 'default')
+    if (presets && !presets[f.preset]) { keep ??= 'keep:nopreset-' + f.preset }
+  }
+  for (const f of chans) out.ch[f.ch] = f.ch === 10 ? 'drums' : `${f.preset} [${f.why}] ${f.name.slice(0, 24)}`
+  if (keep) return { ...out, verdict: keep }
+  if (!chans.some((f) => f.ch === 10 || f.preset !== 'guide-vocal')) return { ...out, verdict: 'keep:vocal-only' }
+  // 렌더러에 넘길 악기 목록(드럼 채널 10은 렌더러 자동 배정에 맡김). 자리(pan)는 렌더러 자동 배정과 같은 방식:
+  // 첫 기타가 겹쳐 치는(double) 톤이면 좌우 두 벌, 그 뒤 기타는 좌우 번갈아, 패드·스트링은 살짝 좌우
+  const instruments = []
+  let guitarSeen = 0, padSeen = 0
+  for (const f of pitched) {
+    const base = { preset: f.preset, channels: [f.ch] }
+    const isG = f.preset.startsWith('guitar')
+    if (isG && presets?.[f.preset]?.double && guitarSeen === 0) {
+      instruments.push({ ...base, name: `${f.ch}-${f.preset}-L`, pan: -0.75 }, { ...base, name: `${f.ch}-${f.preset}-R`, pan: 0.75 })
+    } else {
+      const o = { ...base, name: `${f.ch}-${f.preset}` }
+      if (isG) o.pan = guitarSeen % 2 === 1 ? 0.4 : -0.4
+      else if (/^(pad|strings)/.test(f.preset)) o.pan = padSeen++ % 2 === 0 ? -0.3 : 0.3
+      instruments.push(o)
+    }
+    if (isG) guitarSeen++
+  }
+  return { ...out, verdict: 'ok', instruments }
+}
+let rulesCache = { at: 0, v: null }, presetsCache = null
+async function instRules() {
+  if (Date.now() - rulesCache.at > 30000) {
+    const { data, error } = await sb.from('convert_ctl').select('value').eq('key', 'inst_rules').maybeSingle()
+    if (!error) rulesCache = { at: Date.now(), v: data?.value ?? null }
+  }
+  return rulesCache.v
+}
+async function moduPresets() {
+  if (!presetsCache) presetsCache = JSON.parse(await fs.readFile(path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), 'utf8'))
+  return presetsCache
+}
+async function scoreCtx(ids) {
+  const { data, error } = await sb.rpc('convert_score_ctx', { p_ids: ids })
+  if (error) throw new Error('곡 분류 읽기 실패: ' + error.message)
+  return new Map((data ?? []).map((r) => [r.id, r]))
+}
+// 미리 보기만(소리는 안 만듦): convert_ctl 'plan' = {"on": true} → score_midi_info.plan 에 판정을 적음. 규칙을 고친 뒤 다시 보려면 plan을 null로.
+let planBusy = false
+async function planSome() {
+  if (planBusy) return
+  planBusy = true
+  try {
+    const { data: c } = await sb.from('convert_ctl').select('value').eq('key', 'plan').maybeSingle()
+    if (!c?.value?.on) return
+    const rules = await instRules()
+    if (!rules) { log('미리 보기: 규칙(inst_rules)이 없음'); return }
+    const presets = await moduPresets()
+    let total = 0
+    for (let round = 0; round < 80; round++) {
+      const { data, error } = await sb.rpc('convert_next_plan', { p_n: 400 })
+      if (error) { log('미리 보기: 목록 실패', error.message); return }
+      if (!data?.length) {
+        await sb.from('convert_ctl').upsert({ key: 'plan', value: { on: false, done: true, n: total, at: new Date().toISOString() }, updated_at: new Date().toISOString() })
+        log('미리 보기 끝', total)
+        return
+      }
+      const ctx = await scoreCtx(data.map((r) => r.id))
+      const at = new Date().toISOString()
+      const rows = data.map((r) => { const p = instPlan(r.info, ctx.get(r.id), rules, presets); delete p.instruments; return { score_id: r.id, info: r.info, plan: p, plan_at: at } })
+      const { error: e2 } = await sb.from('score_midi_info').upsert(rows)
+      if (e2) { log('미리 보기: 저장 실패', e2.message); return }
+      total += rows.length
+    }
+  } finally { planBusy = false }
+}
+setInterval(() => { planSome().catch((e) => log('미리 보기 오류', e.message)) }, 20000)
 
 // 서버가 2단계 도중에 재시작됐던 악보(페이지는 있는데 소리·오류 기록이 없음)를 다시 줄에 세움
 async function recover() {
