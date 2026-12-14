@@ -940,6 +940,7 @@ const pickRule = (list, f) => {
 }
 // 소리 번호(Program) → 소리 묶음. 실제 녹음·대표가 고른 합성 소리가 있는 번호만(moduVerdict와 같은 범위)
 const progFine = (p) => (p >= 0 && p <= 5) || p === 7 || (p >= 16 && p <= 20) || (p >= 24 && p <= 39) || (p >= 80 && p <= 103)
+const kindOf = (preset) => (/^(bass|synth-bass)/.test(preset) ? 'bass' : /^guitar/.test(preset) ? 'guitar' : /vocal/.test(preset) ? 'vocal' : 'keys')
 function instPlan(info, ctx, rules, presets) {
   const own = [...new Set([...(ctx?.cats ?? []), ...(ctx?.course_cats ?? [])])]
   const cats = own.length ? own : (ctx?.root_cats ?? [])
@@ -980,9 +981,14 @@ function instPlan(info, ctx, rules, presets) {
       const r = (presets?.programs ?? []).find((x) => f.prog >= x.from && f.prog <= x.to)
       if (!r || (r.preset !== 'guide-vocal' && !progFine(f.prog))) { keep ??= 'keep:prog' + f.prog; f.preset = '-'; continue }
       f.preset = r.preset
-      f.kind = /^(bass|synth-bass)/.test(f.preset) ? 'bass' : /^guitar/.test(f.preset) ? 'guitar' : /vocal/.test(f.preset) ? 'vocal' : 'keys'
+      f.kind = kindOf(f.preset)
       continue
     }
+    // 실제 녹음이 없는 악기의 소리 번호(현악기·관악기 등)가 들어 있으면 예전 소리 그대로 둠 — 이름이 기타·베이스·보컬이면 이름을 믿음(번호가 틀린 악보가 있음)
+    if (f.prog >= 1 && !progFine(f.prog) && (f.kind === 'keys' || f.kind === 'other')) { keep ??= 'keep:prog' + f.prog; f.preset = '-'; continue }
+    // 소리 번호가 들어 있고(0이 아님) 이름으로 고른 종류와 같은 종류의 소리면 그 번호의 톤을 씀(기타프로에서 온 악보: 29 오버드라이브·30 디스토션 등)
+    const pr = f.prog >= 1 && progFine(f.prog) ? (presets?.programs ?? []).find((x) => f.prog >= x.from && f.prog <= x.to) : null
+    if (pr && kindOf(pr.preset) === f.kind) { f.preset = pr.preset; f.why += '/prog'; continue }
     const t = pickRule(rules.tones?.[f.kind], f)
     f.preset = t?.preset ?? rules.defaults?.[f.kind] ?? 'piano'
     f.why += '/' + (t?.id ?? 'default')
