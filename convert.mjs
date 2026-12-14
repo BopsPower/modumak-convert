@@ -735,60 +735,63 @@ async function rsRefill(mode, par) {
   for (const r of data ?? []) if (!have.has(r.id) && !rsActive.has(r.id)) rsQueue.push(r)
   return true
 }
-// 한 번 부르면 약 90초 동안 'par'개를 쉬지 않고 돌림(하나가 끝나면 바로 다음 것) → 돌아가서 새로 올라온 악보가 있는지 봄
-async function resoundSome() {
-  if (rsStop || renderInstalling || Date.now() < rsWaitUntil) return false
-  const c = await resoundCtl()
-  if (c.mode !== 'pilot' && c.mode !== 'all') return false
-  if (MODU === null) MODU = await hasModu()
-  if (!MODU) { rsWaitUntil = Date.now() + 60000; return false }
-  const par = Math.max(1, Math.min(64, Number(c.par) || Math.max(1, os.cpus().length - 1)))
-  if (rsQueue.length < par && !(await rsRefill(c.mode, par))) { rsWaitUntil = Date.now() + 5 * 60000; return false }
-  if (!rsQueue.length) {
-    log(`새 소리로 바꾸기(${c.mode}): 남은 것 없음 — 이번에 바꿈 ${rsDone} · 그대로 둠 ${rsKeep} · 실패 ${rsFail}`)
-    await setStatus({ resound: { mode: c.mode, done: rsDone, keep: rsKeep, fail: rsFail, idle: true } })
-    rsWaitUntil = Date.now() + 2 * 60000
-    return false
-  }
-  rsTmpDir = await rsTmp()
-  const until = Date.now() + 90000
-  const running = new Set()
-  const startOne = (s) => {
-    rsActive.add(s.id)
-    const t0 = Date.now()
-    const seen = (rsSeen.get(s.id) ?? 0) + 1
-    rsSeen.set(s.id, seen)
-    const p = (async () => {
-      try {
-        if (seen > 3) throw new Error('같은 악보가 계속 돌아옴')
-        const r = await resoundOne(s)
-        rsFailRun = 0
-        if (r.startsWith('keep:')) rsKeep++; else if (r.startsWith('새 소리')) { rsDone++; rsSecs += (Date.now() - t0) / 1000 }
-        log('새 소리로 바꾸기', s.id, r, `${Math.round((Date.now() - t0) / 1000)}초`, `(바꿈 ${rsDone} · 그대로 ${rsKeep} · 실패 ${rsFail} · 동시에 ${par})`)
-      } catch (e) {
-        rsFailRun++; rsFail++
-        const why = String(e.message).split('\n')[0].slice(0, 150)
-        log('새 소리로 바꾸기 실패', s.id, why)
-        await sb.from('scores').update({ snd: 'fail:' + why }).eq('id', s.id).then(() => {}, () => {})
-      } finally { rsActive.delete(s.id); running.delete(p) }
-    })()
-    running.add(p)
-  }
-  while (!rsStop) {
-    while (running.size < par && rsQueue.length && Date.now() < until) startOne(rsQueue.shift())
-    if (!running.size) break
-    await Promise.race(running)
-    if (rsFailRun >= 8) rsStop = true
-    if (Date.now() < until && rsQueue.length < par) await rsRefill(c.mode, par)
-  }
-  await Promise.all(running)
-  if (Date.now() - rsLastStatus > 60000 || rsStop) {
-    rsLastStatus = Date.now()
-    await setStatus({ resound: { mode: c.mode, par, done: rsDone, keep: rsKeep, fail: rsFail, avgSec: rsDone ? Math.round(rsSecs / rsDone) : null, stopped: rsStop || undefined } })
-  }
-  if (rsStop) log('새 소리로 바꾸기: 연속 실패 → 멈춤(원인을 고친 뒤 서비스를 다시 시작하면 이어서 함)')
-  return !rsStop
+// 'par'개를 쉬지 않고 돌림(하나가 끝나면 바로 다음 것). 새로 올라온 악보 변환(tick)과는 따로 돎.
+// (12/14: 처음엔 90초마다 멈춰 '돌던 것이 다 끝나기'를 기다렸는데, 긴 곡 하나가 몇 분 걸리면 그동안 나머지 30자리가 놀았음 → 멈추지 않게 바꿈)
+let rsRunning = false, rsT0 = 0
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+async function resoundRun() {
+  if (rsRunning || rsStop || renderInstalling || Date.now() < rsWaitUntil) return
+  rsRunning = true
+  try {
+    let c = await resoundCtl()
+    if (c.mode !== 'pilot' && c.mode !== 'all') return
+    if (MODU === null) MODU = await hasModu()
+    if (!MODU) { rsWaitUntil = Date.now() + 60000; return }
+    rsTmpDir = await rsTmp()
+    const running = new Set()
+    const startOne = (s, par) => {
+      rsActive.add(s.id)
+      const t0 = Date.now()
+      const seen = (rsSeen.get(s.id) ?? 0) + 1
+      rsSeen.set(s.id, seen)
+      const p = (async () => {
+        try {
+          if (seen > 3) throw new Error('같은 악보가 계속 돌아옴')
+          const r = await resoundOne(s)
+          rsFailRun = 0
+          if (r.startsWith('keep:')) rsKeep++; else if (r.startsWith('새 소리')) { rsDone++; rsSecs += (Date.now() - t0) / 1000 }
+          log('새 소리로 바꾸기', s.id, r, `${Math.round((Date.now() - t0) / 1000)}초`, `(바꿈 ${rsDone} · 그대로 ${rsKeep} · 실패 ${rsFail} · 동시에 ${par})`)
+        } catch (e) {
+          rsFailRun++; rsFail++
+          const why = String(e.message).split('\n')[0].slice(0, 150)
+          log('새 소리로 바꾸기 실패', s.id, why)
+          await sb.from('scores').update({ snd: 'fail:' + why }).eq('id', s.id).then(() => {}, () => {})
+        } finally { rsActive.delete(s.id); running.delete(p) }
+      })()
+      running.add(p)
+    }
+    if (!rsT0) rsT0 = Date.now()
+    let par = 1
+    const status = (extra = {}) => setStatus({ resound: { mode: c.mode, par, done: rsDone, keep: rsKeep, fail: rsFail, avgSec: rsDone ? Math.round(rsSecs / rsDone) : null, perMin: Math.round((rsDone + rsKeep) / Math.max(1, (Date.now() - rsT0) / 60000)), running: running.size, stopped: rsStop || undefined, ...extra } })
+    for (;;) {
+      c = await resoundCtl() // 30초마다 새로 읽음 → 조종 값을 off로 바꾸면 새로 시작하지 않고, 돌던 것만 마침
+      const on = !rsStop && (c.mode === 'pilot' || c.mode === 'all')
+      par = Math.max(1, Math.min(64, Number(c.par) || Math.max(1, os.cpus().length - 1)))
+      if (on && rsQueue.length < par && !(await rsRefill(c.mode, par))) await sleep(5000)
+      while (on && running.size < par && rsQueue.length) startOne(rsQueue.shift(), par)
+      if (!running.size) {
+        if (on) { log(`새 소리로 바꾸기(${c.mode}): 남은 것 없음 — 이번에 바꿈 ${rsDone} · 그대로 둠 ${rsKeep} · 실패 ${rsFail}`); rsWaitUntil = Date.now() + 2 * 60000 }
+        await status({ idle: true })
+        break
+      }
+      await Promise.race(running)
+      if (rsFailRun >= 8) rsStop = true
+      if (Date.now() - rsLastStatus > 60000) { rsLastStatus = Date.now(); await status() }
+    }
+    if (rsStop) log('새 소리로 바꾸기: 연속 실패 → 멈춤(원인을 고친 뒤 서비스를 다시 시작하면 이어서 함)')
+  } finally { rsRunning = false }
 }
+setInterval(() => { resoundRun().catch((e) => log('새 소리로 바꾸기 오류', e.message)) }, 15000)
 
 // 줄 서기: 새로 올라온 악보의 1단계를 항상 먼저. 2단계(소리)는 1단계 줄이 비었을 때 하나씩.
 const later = []
@@ -814,8 +817,7 @@ async function tick() {
         continue
       }
       if (!(data ?? []).length && await promoteHold()) continue
-      // 새 소리로 바꾸기가 켜져 있으면 나중 단계(PDF 등)보다 먼저(대표 12/14 "더 급한 작업") — 약 90초 돌리고 이 차례를 마침(새로 올라온 악보를 항상 먼저 보게)
-      if (await resoundSome()) { again = true; break }
+      // 새 소리로 바꾸기는 따로 돎(resoundRun) — 여기서는 새로 올라온 악보와 나중 단계만
       const job = later.shift()
       // 할 일이 없으면 기존 VBR MP3를 CBR로(한 묶음) — 끝나면 이 차례를 마치고 바로 다음 차례
       if (!job) { again = await fixVbrSome(); break }
