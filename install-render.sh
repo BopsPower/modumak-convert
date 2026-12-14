@@ -12,8 +12,15 @@ VER="${1:-manual}"
 S=$R/src/modu-render
 export DEBIAN_FRONTEND=noninteractive
 echo "== $(date -u +%T) 1/6 빌드 도구"
-apt-get update -qq || echo "!! apt-get update 실패 — 이미 설치돼 있으면 계속"
-apt-get install -y -qq build-essential cmake git pkg-config libasound2-dev libfreetype-dev libsndfile1-dev lame unzip curl patch || echo "!! apt-get install 실패 — 이미 설치돼 있으면 계속"
+# 켜진 직후에는 시스템 자동 업데이트가 apt를 잡고 있을 수 있어 잠금이 풀릴 때까지 기다림(최대 15분)
+APT="apt-get -o DPkg::Lock::Timeout=900 -y -qq"
+$APT update || echo "!! apt-get update 실패 — 이미 설치돼 있으면 계속"
+# JUCE 보조 도구(juceaide)가 freetype2·fontconfig·X11 헤더를 씀 — fontconfig가 빠지면 freetype 헤더(ft2build.h)도 못 찾음(12/14 서버 첫 설치 실패 원인)
+$APT install build-essential cmake git pkg-config patch unzip curl lame \
+  libasound2-dev libfreetype-dev libfontconfig-dev libsndfile1-dev libx11-dev libxext-dev libxrender-dev \
+  || echo "!! apt-get install 실패 — 이미 설치돼 있으면 계속"
+$APT install libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev || echo "!! X11 덧붙임 패키지 설치 실패 — 없어도 되는 것"
+pkg-config --exists freetype2 fontconfig alsa sndfile x11 xext || { echo "!! 개발 패키지가 모자람:"; pkg-config --print-errors --exists freetype2 fontconfig alsa sndfile x11 xext 2>&1 | head -6; exit 1; }
 for c in g++ cmake git patch lame; do command -v $c >/dev/null || { echo "!! $c 가 없음"; exit 1; }; done
 install -d $R/src $R/kits $R/configs
 [ -f "$S/src/Main.cpp" ] || { echo "!! $S 에 소스가 없음"; exit 1; }

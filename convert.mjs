@@ -620,7 +620,8 @@ async function ensureRender() {
   if (cur === RENDER_VER) { await setStatus({ ver: cur, state: 'ready' }); return }
   renderInstalling = true
   const logFile = '/var/log/modu-render-install.log'
-  const tailLog = async () => { try { return (await fs.readFile(logFile, 'utf8')).slice(-1800) } catch { return '' } }
+  // 단계 표시(==)와 경고(!!) 줄은 따로 모아 앞에 붙임 — 끝부분만 보면 앞에서 난 경고(apt 실패 등)를 놓침
+  const tailLog = async () => { try { const t = await fs.readFile(logFile, 'utf8'); const marks = t.split('\n').filter((l) => /^(==|!!)/.test(l)).join('\n').slice(-900); return marks + '\n…\n' + t.slice(-1500) } catch { return '' } }
   try {
     log('새 렌더러 설치 시작', RENDER_VER, cur ? `(지금 ${cur})` : '(처음)')
     await setStatus({ ver: cur || null, want: RENDER_VER, state: 'installing', log: '' })
