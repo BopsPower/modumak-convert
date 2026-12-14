@@ -415,9 +415,13 @@ async function phaseAudio(score) {
     let snd = null // 소리 표시(modu-lms supabase/157_resound.sql): modu1 = 새 소리, keep:… = 예전 소리 그대로 두는 악기, fail:… = 새 소리 실패
     if (MODU && (await exists(path.join(work, 'score.mid')))) {
       try {
-        const v = moduVerdict(await moduPlan(work))
-        if (v.ok) { ({ stems } = await midiToMp3Modu(work)); snd = 'modu1' }
-        else snd = 'keep:' + v.why
+        const pr = await planRender(id, work)
+        if (pr.ok) {
+          const r = await midiToMp3Modu(work, pr.cfg)
+          const skipped = Object.keys(r.rep?.skippedChannels ?? {}).filter((c) => !pr.quiet.includes(Number(c)))
+          if (skipped.length) throw new Error('소리를 못 낸 채널: ' + skipped.join(','))
+          stems = r.stems; snd = 'modu1'
+        } else snd = pr.why
       } catch (e) { errors.push('modu-render: ' + String(e.message).split('\n')[0]); stems = []; snd = 'fail:render'; await fs.rm(path.join(work, 'score.mp3'), { force: true }) }
     }
     if (!(await exists(path.join(work, 'score.mp3'))) && FLUID && (await exists(path.join(work, 'score.mid')))) {
@@ -670,6 +674,25 @@ async function oldSeconds(mp3Path) {
     return size ? size / (multi ? 20000 : 16000) : null
   } catch { return null }
 }
+// 이 악보를 어떤 소리로 만들지 정함: 악기·톤 고르기 규칙(convert_ctl 'inst_rules')이 켜져 있으면 그것으로(악보마다 설정 파일을 만들어 렌더러에 넘김),
+// 아니면 렌더러 자동 배정(소리 번호·이름)으로. 새로 올린 악보(phaseAudio)와 기존 악보 바꾸기(resoundOne)가 같이 씀.
+async function planRender(id, work, midi = null) {
+  const rules = await instRules()
+  if (!rules?.on) {
+    const v = moduVerdict(await moduPlan(work))
+    return v.ok ? { ok: true, cfg: MODU_RENDER_CFG, quiet: [], picked: null } : { ok: false, why: 'keep:' + v.why }
+  }
+  const info = midiInfo(midi ?? await fs.readFile(path.join(work, 'score.mid')))
+  if (!info) throw new Error('MIDI를 읽지 못함')
+  const { instruments, silent, ...plan } = instPlan(info, (await scoreCtx([id])).get(id), rules, await moduPresets())
+  await sb.from('score_midi_info').upsert({ score_id: id, info, plan, plan_at: new Date().toISOString() })
+  if (plan.verdict !== 'ok') return { ok: false, why: plan.verdict }
+  const base = JSON.parse(await fs.readFile(MODU_RENDER_CFG, 'utf8'))
+  delete base.auto // 채널은 모두 위에서 정함(자동 배정이 켜져 있으면 쌍둥이 채널까지 소리 냄)
+  const cfg = path.join(work, 'config.json')
+  await fs.writeFile(cfg, JSON.stringify({ ...base, presets: path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), instruments }))
+  return { ok: true, cfg, quiet: silent ?? [], picked: Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(',') }
+}
 async function resoundOne(s) {
   const work = await fs.mkdtemp(path.join(rsTmpDir, 'rs-'))
   try {
@@ -677,25 +700,9 @@ async function resoundOne(s) {
     if (error || !blob) throw new Error('MIDI 받기 실패: ' + (error?.message ?? '빈 파일'))
     const midi = Buffer.from(await blob.arrayBuffer())
     await fs.writeFile(path.join(work, 'score.mid'), midi)
-    // 악기·톤 고르기 규칙(convert_ctl 'inst_rules')이 켜져 있으면 그것으로, 아니면 렌더러 자동 배정(소리 번호·이름)으로
-    let cfg = MODU_RENDER_CFG, picked = null, quiet = []
-    const rules = await instRules()
-    if (rules?.on) {
-      const info = midiInfo(midi)
-      if (!info) throw new Error('MIDI를 읽지 못함')
-      const { instruments, silent, ...plan } = instPlan(info, (await scoreCtx([s.id])).get(s.id), rules, await moduPresets())
-      quiet = silent ?? []
-      await sb.from('score_midi_info').upsert({ score_id: s.id, info, plan, plan_at: new Date().toISOString() })
-      if (plan.verdict !== 'ok') { await markSnd(s.id, plan.verdict); return plan.verdict }
-      const base = JSON.parse(await fs.readFile(MODU_RENDER_CFG, 'utf8'))
-      cfg = path.join(work, 'config.json')
-      delete base.auto // 채널은 모두 위에서 정함(자동 배정이 켜져 있으면 쌍둥이 채널까지 소리 냄)
-      await fs.writeFile(cfg, JSON.stringify({ ...base, presets: path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), instruments }))
-      picked = Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(',')
-    } else {
-      const v = moduVerdict(await moduPlan(work))
-      if (!v.ok) { await markSnd(s.id, 'keep:' + v.why); return 'keep:' + v.why }
-    }
+    const pr = await planRender(s.id, work, midi)
+    if (!pr.ok) { await markSnd(s.id, pr.why); return pr.why }
+    const { cfg, quiet, picked } = pr
     const oldSec = await oldSeconds(s.mp3_path)
     const { stems, rep } = await midiToMp3Modu(work, cfg)
     if (!rep || !(rep.seconds > 1)) throw new Error('렌더 요약 없음')
