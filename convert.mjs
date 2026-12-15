@@ -1226,5 +1226,7 @@ setInterval(() => { wakeStems().catch(() => {}) }, 30000)
 
 log('변환 서버 시작, MuseScore:', MSCORE, FIX_VBR ? `· CBR 바꾸기 켜짐(동시에 ${FIX_PAR}, ${FIX_KBPS}k)` : '')
 await ensureSwap()
+// 서버 상태를 DB에 남김(SQL 편집기에서 봄 — convert_ctl 'render'): 켜진 때·코드 판·메모리·스왑·새 소리가 들어가는 한도
+await setStatus({ boot: { at: new Date().toISOString(), code: await run('git', ['rev-parse', '--short', 'HEAD']).then((r) => r.stdout.trim(), () => '?'), ramMb: Math.round(os.totalmem() / 1048576), swapMb: Math.round(SWAP_MB), root: process.getuid?.() === 0, fitMb: renderFits(0, 1).have, timeoutMin: RENDER_TIMEOUT / 60000 } })
 ensureRender().catch(e => log('새 렌더러 확인 실패', e.message))
 recover().catch(e => log('복구 확인 실패', e.message)).finally(() => { tick(); setInterval(tick, INTERVAL) })
