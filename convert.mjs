@@ -12,6 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { wavShift, mp3Kind } from './wavshift.mjs'
+import { fixOrphanRepeats, midiSeconds, renderNeedMb, repeatInfo } from './scorefix.mjs'
 
 const run = promisify(execFile)
 const SUPABASE_URL = process.env.SUPABASE_URL
@@ -187,7 +188,8 @@ function fixBassClef(xml, major) {
 }
 
 // 원본을 작업 폴더에 받음 (+ MusicXML 제목/작곡가 보정)
-async function prepare(score, work) {
+// repeats: 소리·마디 시각을 만들 때만 켬(시작 반복표 없는 끝 반복표 손보기 — scorefix.mjs). PDF(인쇄·내려받기)는 원본 그대로
+async function prepare(score, work, { repeats = false } = {}) {
   const { data, error } = await sb.storage.from('scores').download(score.file_path)
   if (error || !data) throw new Error('원본 파일을 받지 못했어요: ' + (error?.message ?? ''))
   // 원본 확장자 유지 (.mscz / .musicxml / .mxl / .xml / .gp 등 모두 MuseScore가 읽음)
@@ -213,6 +215,10 @@ async function prepare(score, work) {
     if (fixed !== xml) { xml = fixed; changed = true; log('드럼(보통 음으로 적힘) → 드럼 악기로 바꿈', score.id) }
     const bass = fixBassClef(xml, score.major)
     if (bass !== xml) { xml = bass; changed = true; log('베이스 높은음자리표 → 낮은음자리표', score.id) }
+    if (repeats) {
+      const rp = fixOrphanRepeats(xml)
+      if (rp.added.length) { xml = rp.xml; changed = true; log(`시작 반복표 넣음 ${rp.added.length}곳(마디 ${rp.added.slice(0, 8).map((n) => n + 1).join(',')}${rp.added.length > 8 ? '…' : ''})`, score.id) }
+    }
     if (changed) { await fs.writeFile(src, xml); log('MusicXML 보정', score.id) }
   }
   return { ext, inName }
@@ -360,23 +366,43 @@ function moduVerdict(auto) {
   if (!rows.some((r) => r.preset !== 'guide-vocal')) return { ok: false, why: 'vocal-only' }
   return { ok: true, rows }
 }
+// 새 렌더러는 곡 전체를 메모리에 올려 만듦 → 긴 곡·악기 많은 곡은 작은 서버(2GB)에서 메모리가 모자라 죽고,
+// 그러면 systemd가 서비스를 통째로 다시 켜서 그 악보가 '변환 중'으로 남았음(2026-12-15 하농 39번 등).
+// → 만들기 전에 어림해 보고 모자라면 새 소리를 건너뜀(표시 fail:mem — 큰 서버로 키웠을 때 다시 돌림)
+const MEM_SHARE = Number(process.env.RENDER_MEM_SHARE) || 0.72
+// 스왑이 있으면 그 절반까지는 쳐 줌(느려지지만 죽지는 않음)
+const SWAP_MB = await fs.readFile('/proc/meminfo', 'utf8').then((t) => Number(/SwapTotal:\s+(\d+)/.exec(t)?.[1] ?? 0) / 1024, () => 0)
+function renderFits(seconds, instruments) {
+  const need = renderNeedMb(seconds, instruments), have = Math.round((os.totalmem() / 1048576) * MEM_SHARE + SWAP_MB * 0.5)
+  return { ok: need <= have, need, have }
+}
+class MemError extends Error {}
+function checkMem(midi, instruments) {
+  const ms = midiSeconds(midi)
+  if (!ms) return null
+  const fit = renderFits(ms.noteSec + 6, Math.max(1, instruments || ms.chans))
+  if (!fit.ok) throw new MemError(`메모리 부족: ${Math.round(ms.noteSec / 60)}분 · 악기 ${Math.max(1, instruments || ms.chans)} → 약 ${fit.need}MB 필요(쓸 수 있는 것 ${fit.have}MB)`)
+  return ms
+}
+// 렌더 시간 제한: 작은 서버 30분, 코어가 8개 이상이면(잠깐 키운 큰 서버) 3시간 — 긴 연습곡 모음
+const RENDER_TIMEOUT = (os.cpus().length >= 8 ? 180 : 30) * 60000
 async function midiToMp3Modu(work, cfg = MODU_RENDER_CFG) {
   // 6분 곡이 2코어에서 약 1.5~5분 — 넉넉히 30분
   // 스템 앞 1초 무음(--stems-lead 1): 사이트 믹서가 소리를 끈 채 먼저 돌려 악기끼리 맞춘 뒤 켬 — 곡 맨 앞에서도(대표 12/14 시작 싱크)
-  const { stdout } = await run(MODU_RENDER, ['--config', cfg, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems', '--stems-lead', '1'], { cwd: work, timeout: 1800000, maxBuffer: 16 * 1024 * 1024 })
+  const { stdout } = await run(MODU_RENDER, ['--config', cfg, '--midi', 'score.mid', '--out', 'score.wav', '--stems', 'stems', '--stems-lead', '1'], { cwd: work, timeout: RENDER_TIMEOUT, maxBuffer: 16 * 1024 * 1024 })
   const groups = []
   for (const g of ['vocal', 'guitar', 'bass', 'drums', 'keys']) if (await exists(path.join(work, 'stems', `${g}.wav`))) groups.push(g)
   // 악기 종류가 둘 이상일 때만 믹서용 소리를 둠(하나뿐이면 전체 소리와 같은 파일 — 저장 공간만 씀). 전체 소리는 여럿이면 160k, 하나면 128k
   const multi = groups.length >= 2
   // 고정 비트레이트(CBR)로 — 가변(VBR, -V)이면 브라우저가 중간으로 옮길 때 자리를 어림짐작해서 실제 소리가 최대 1~2초 어긋남
   // (2026-12-14 대표 "재생을 처음 시작하는 음들의 싱크가 안맞고, 악보 역시 싱크를 따라가지 못하는" → 재 보니 VBR −678~+171ms·악기마다 다름, CBR 0~27ms)
-  await run('lame', ['--quiet', '--cbr', '-b', multi ? '160' : '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 })
+  await run('lame', ['--quiet', '--cbr', '-b', multi ? '160' : '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 1800000 })
   await fs.rm(path.join(work, 'score.wav'), { force: true })
   const stems = []
   for (const g of groups) {
     const w = path.join(work, 'stems', `${g}.wav`)
     if (multi) {
-      await run('lame', ['--quiet', '--cbr', '-b', '128', w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 300000 }) // 스템은 모두 같은 비트레이트(같은 프레임 자리 → 옮겨도 서로 같음)
+      await run('lame', ['--quiet', '--cbr', '-b', '128', w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 1800000 }) // 스템은 모두 같은 비트레이트(같은 프레임 자리 → 옮겨도 서로 같음)
       stems.push(g)
     }
     await fs.rm(w, { force: true })
@@ -386,9 +412,11 @@ async function midiToMp3Modu(work, cfg = MODU_RENDER_CFG) {
   return { stems, rep }
 }
 async function midiToMp3(work) {
-  await run('fluidsynth', ['-ni', '-g', '0.8', '-r', '44100', '-F', 'score.wav', SF2, 'score.mid'], { cwd: work, timeout: 300000, maxBuffer: 8 * 1024 * 1024 })
-  await run('lame', ['--quiet', '--cbr', '-b', '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 300000 }) // CBR: 위 midiToMp3Modu 설명 참고(VBR은 중간 재생이 어긋남)
-  await fs.rm(path.join(work, 'score.wav'), { force: true })
+  // 시간 제한 30분(전에는 5분 — 1시간 넘는 연습곡 모음이 걸려 MuseScore MP3로 넘어갔고 그것도 잘렸음). 실패하면 만들다 만 파일을 지움
+  try {
+    await run('fluidsynth', ['-ni', '-g', '0.8', '-r', '44100', '-F', 'score.wav', SF2, 'score.mid'], { cwd: work, timeout: 1800000, maxBuffer: 8 * 1024 * 1024 })
+    await run('lame', ['--quiet', '--cbr', '-b', '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 1800000 }) // CBR: 위 midiToMp3Modu 설명 참고(VBR은 중간 재생이 어긋남)
+  } catch (e) { await fs.rm(path.join(work, 'score.mp3'), { force: true }); throw e } finally { await fs.rm(path.join(work, 'score.wav'), { force: true }) }
 }
 
 // 소리 단계(빠른 공개): 소리(MP3) + 마디 시각(measures.json) → 'done'. 작업 폴더는 바로 지움(수천 개 줄 서도 디스크가 안 참)
@@ -405,7 +433,7 @@ async function phaseAudio(score) {
   await sb.from('scores').update({ convert_status: 'converting', convert_error: null }).eq('id', id)
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'mp-'))
   try {
-    const { inName } = await prepare(score, work)
+    const { inName } = await prepare(score, work, { repeats: true })
     const base = `out/${id}`
     const t0 = Date.now()
     if (FLUID === null) { FLUID = await hasFluid(); log('소리 만들기 방식', FLUID ? 'FluidSynth(MIDI → MP3)' : 'MuseScore MP3') }
@@ -417,19 +445,21 @@ async function phaseAudio(score) {
       try {
         const pr = await planRender(id, work)
         if (pr.ok) {
+          checkMem(await fs.readFile(path.join(work, 'score.mid')), pr.n)
           const r = await midiToMp3Modu(work, pr.cfg)
           const skipped = Object.keys(r.rep?.skippedChannels ?? {}).filter((c) => !pr.quiet.includes(Number(c)))
           if (skipped.length) throw new Error('소리를 못 낸 채널: ' + skipped.join(','))
           stems = r.stems; snd = 'modu1'
         } else snd = pr.why
-      } catch (e) { errors.push('modu-render: ' + String(e.message).split('\n')[0]); stems = []; snd = 'fail:render'; await fs.rm(path.join(work, 'score.mp3'), { force: true }) }
+      } catch (e) { errors.push('modu-render: ' + String(e.message).split('\n')[0]); stems = []; snd = e instanceof MemError ? 'fail:mem' : 'fail:render'; await fs.rm(path.join(work, 'score.mp3'), { force: true }); await fs.rm(path.join(work, 'score.wav'), { force: true }) }
     }
     if (!(await exists(path.join(work, 'score.mp3'))) && FLUID && (await exists(path.join(work, 'score.mid')))) {
       try { await midiToMp3(work) } catch (e) { errors.push('fluidsynth: ' + String(e.message).split('\n')[0]) }
     }
     if (!(await exists(path.join(work, 'score.mp3')))) {
-      // FluidSynth가 안 되면 MuseScore로 한 번 더
-      try { await mscore(['-o', 'score.mp3', inName], work) } catch (e) { errors.push('score.mp3: ' + e.message.split('\n')[0]) }
+      // FluidSynth가 안 되면 MuseScore로 한 번 더. 시간 제한에 걸리면 만들다 만(앞부분만 있는) 파일이 남으므로 지움
+      // — 전에는 그 잘린 파일이 그대로 올라갔음(하농·체르니 모음 7개, 2026-12-15 찾음)
+      try { await mscore(['-o', 'score.mp3', inName], work) } catch (e) { errors.push('score.mp3: ' + e.message.split('\n')[0]); await fs.rm(path.join(work, 'score.mp3'), { force: true }) }
     }
     const files = await fs.readdir(work)
     if (!files.includes('score.mp3')) throw new Error('소리 파일 없음: ' + errors.join(' | '))
@@ -680,7 +710,7 @@ async function planRender(id, work, midi = null) {
   const rules = await instRules()
   if (!rules?.on) {
     const v = moduVerdict(await moduPlan(work))
-    return v.ok ? { ok: true, cfg: MODU_RENDER_CFG, quiet: [], picked: null } : { ok: false, why: 'keep:' + v.why }
+    return v.ok ? { ok: true, cfg: MODU_RENDER_CFG, quiet: [], picked: null, n: v.rows.length } : { ok: false, why: 'keep:' + v.why }
   }
   const info = midiInfo(midi ?? await fs.readFile(path.join(work, 'score.mid')))
   if (!info) throw new Error('MIDI를 읽지 못함')
@@ -691,7 +721,7 @@ async function planRender(id, work, midi = null) {
   delete base.auto // 채널은 모두 위에서 정함(자동 배정이 켜져 있으면 쌍둥이 채널까지 소리 냄)
   const cfg = path.join(work, 'config.json')
   await fs.writeFile(cfg, JSON.stringify({ ...base, presets: path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), instruments }))
-  return { ok: true, cfg, quiet: silent ?? [], picked: Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(',') }
+  return { ok: true, cfg, quiet: silent ?? [], picked: Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(','), n: instruments.length }
 }
 async function resoundOne(s) {
   const work = await fs.mkdtemp(path.join(rsTmpDir, 'rs-'))
@@ -703,6 +733,7 @@ async function resoundOne(s) {
     const pr = await planRender(s.id, work, midi)
     if (!pr.ok) { await markSnd(s.id, pr.why); return pr.why }
     const { cfg, quiet, picked } = pr
+    try { checkMem(midi, pr.n) } catch (e) { if (!(e instanceof MemError)) throw e; await markSnd(s.id, 'fail:mem'); return 'fail:mem ' + e.message }
     const oldSec = await oldSeconds(s.mp3_path)
     const { stems, rep } = await midiToMp3Modu(work, cfg)
     if (!rep || !(rep.seconds > 1)) throw new Error('렌더 요약 없음')
@@ -918,6 +949,46 @@ async function surveySome() {
 }
 setInterval(() => { surveySome().catch((e) => log('훑어보기 오류', e.message)) }, 30000)
 
+// ── 악보 반복표 훑어보기 (2026-12-15) ──
+// 시작 반복표 없는 끝 반복표(scorefix.mjs 설명)가 있는 악보가 몇 개인지 — 모든 MusicXML 원본을 읽어 score_rep_info 표에 모음(modu-lms supabase/168).
+// 켜기: convert_ctl 'repsurvey' = {"on": true}. 소리·파일은 건드리지 않음(읽기만).
+let repBusy = false
+async function repSurveySome() {
+  if (repBusy) return
+  repBusy = true
+  try {
+    const { data: c } = await sb.from('convert_ctl').select('value').eq('key', 'repsurvey').maybeSingle()
+    if (!c?.value?.on) return
+    let total = 0
+    for (let round = 0; round < 60; round++) {
+      const { data, error } = await sb.rpc('convert_next_rep_info', { p_n: 200 })
+      if (error) { log('반복표 훑어보기: 목록 실패', error.message); return }
+      if (!data?.length) {
+        await sb.from('convert_ctl').upsert({ key: 'repsurvey', value: { on: false, done: true, at: new Date().toISOString() }, updated_at: new Date().toISOString() })
+        log('반복표 훑어보기 끝', total)
+        return
+      }
+      const rows = []
+      let i = 0
+      await Promise.all(Array.from({ length: 8 }, async () => {
+        for (;;) {
+          const s = data[i++]
+          if (!s) return
+          try {
+            const { data: blob, error: e } = await sb.storage.from('scores').download(s.file_path)
+            if (e || !blob) throw new Error(e?.message ?? '파일 없음')
+            rows.push({ score_id: s.id, info: repeatInfo(Buffer.from(await blob.arrayBuffer()).toString('utf8')) })
+          } catch (e) { rows.push({ score_id: s.id, info: { error: String(e.message).slice(0, 120) } }) }
+        }
+      }))
+      const { error: e2 } = await sb.from('score_rep_info').upsert(rows)
+      if (e2) { log('반복표 훑어보기: 저장 실패', e2.message); return }
+      total += rows.length
+    }
+  } finally { repBusy = false }
+}
+setInterval(() => { repSurveySome().catch((e) => log('반복표 훑어보기 오류', e.message)) }, 30000)
+
 // ── 악기·톤 고르기 (2026-12-14) ──
 // 사이트 악보 MIDI는 소리 번호가 거의 다 0(피아노) → 채널마다 파트 이름·음역·곡 분류·장르로 악기 종류(kind)와 톤(preset)을 고름.
 // 규칙은 DB에 둠(convert_ctl 'inst_rules') — 서버를 다시 켜지 않고 다듬을 수 있게. 규칙 모양·지금 값: modu-lms supabase/160.
@@ -1081,7 +1152,18 @@ async function planSome() {
 setInterval(() => { planSome().catch((e) => log('미리 보기 오류', e.message)) }, 20000)
 
 // 서버가 2단계 도중에 재시작됐던 악보(페이지는 있는데 소리·오류 기록이 없음)를 다시 줄에 세움
+// 서버가 다시 켜졌을 때 '변환 중'으로 남은 악보: 켜진 직후에는 아무것도 돌고 있지 않으므로 모두 멈춘 것.
+// 자동으로 다시 줄 세우지는 않음(그 악보가 서버를 죽이는 것이면 끝없이 되풀이됨) — 소리가 있으면 그대로 'done', 없으면 'failed'
+async function unstick() {
+  const { data } = await sb.from('scores').select('id, title, mp3_path').eq('convert_status', 'converting').limit(200)
+  for (const s of data ?? []) {
+    const patch = s.mp3_path ? { convert_status: 'done', convert_error: '변환하다 서버가 다시 켜짐 — 예전 소리 그대로(다시 하려면 pending)' } : { convert_status: 'failed', convert_error: '변환하다 서버가 다시 켜짐(다시 하려면 pending)' }
+    await sb.from('scores').update(patch).eq('id', s.id).eq('convert_status', 'converting')
+    log('멈춰 있던 변환 정리', s.id, s.title, '→', patch.convert_status)
+  }
+}
 async function recover() {
+  await unstick().catch((e) => log('멈춘 변환 정리 실패', e.message))
   if (AUDIO_FIRST) {
     // 소리는 있는데 PDF·MIDI가 아직 없는 악보 → 나중 단계 줄에 (재시작해도 이어서)
     for (let from = 0; ; from += 1000) {

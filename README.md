@@ -32,3 +32,15 @@ VM 메타데이터 `startup-script`가 부팅할 때마다 `git pull` + 재시�
 - 진행: `select mp3_fmt is not null as done, count(*) from scores where mp3_path is not null group by 1;` · 실패: `mp3_fmt like 'fail:%'`
 - CPU가 4개 이상이면 CPU 수만큼 한꺼번에(`FIX_VBR_PAR`로 바꿈). 끄기: `/etc/modumak-convert.env`에 `FIX_VBR=0`
 - 빨리 끝내려면 VM을 잠깐 큰 것으로(중지 → 머신 유형 변경 → 시작), 끝나면 e2-small로 되돌림(결제 변경 = 대표 확인)
+
+## 시작 반복표 없는 끝 반복표 · 긴 곡 (2026-12-15)
+- 사운드슬라이스에서 내보낸 MusicXML에는 끝 반복표(:|)만 있고 시작 반복표(|:)가 없는 악보가 있음. MuseScore는 그때마다 **곡 맨 처음으로** 돌아가서
+  하농 39번(360마디, 끝 반복표 36개)이 6,912마디·1시간 55분으로 불어났음. → 소리·마디 시각을 만들 때는 변환 전에 '앞의 끝 반복표 다음 마디'에
+  시작 반복표를 넣음(`scorefix.mjs` `fixOrphanRepeats`, MuseScore에 넘기는 사본에만 · PDF는 원본 그대로). 사이트 화면의 연주 순서(`playedSeq`)와 같은 읽기.
+- 시험: `node test-scorefix.mjs` (서버를 켜지 않음)
+- 이미 변환해 둔 악보 중 같은 문제가 있는 것 세기: `convert_ctl` 'repsurvey' = `{"on": true}` → `score_rep_info`(modu-lms supabase/168). 읽기만 함.
+  고치려면 그 악보를 `pending`으로(소리·마디 시각을 처음부터 다시 만듦).
+- 소리 만들기가 시간 제한에 걸리면 만들다 만 MP3를 지움(전에는 앞부분만 있는 파일이 그대로 올라갔음). FluidSynth·lame 시간 제한 30분.
+- 새 렌더러는 곡 전체를 메모리에 올림: 피아노 1대 1분에 약 116MB, 악기 하나 늘 때마다 1분에 약 37MB(+기본 110MB). 모자랄 것 같으면 건너뛰고
+  `snd = 'fail:mem'`(새 악보는 FluidSynth 소리로 공개). e2-small(2GB)은 피아노 약 11분 · 악기 7개 밴드 약 3.8분까지. 큰 서버에서 다시 돌리려면 그 악보를 `pending`으로.
+- 서버가 다시 켜질 때 '변환 중'으로 남은 악보는 스스로 정리함(소리가 있으면 `done`, 없으면 `failed` — 자동으로 다시 줄 세우지 않음).
