@@ -370,10 +370,34 @@ function moduVerdict(auto) {
 // 그러면 systemd가 서비스를 통째로 다시 켜서 그 악보가 '변환 중'으로 남았음(2026-12-15 하농 39번 등).
 // → 만들기 전에 어림해 보고 모자라면 새 소리를 건너뜀(표시 fail:mem — 큰 서버로 키웠을 때 다시 돌림)
 const MEM_SHARE = Number(process.env.RENDER_MEM_SHARE) || 0.72
-// 스왑이 있으면 그 절반까지는 쳐 줌(느려지지만 죽지는 않음)
-const SWAP_MB = await fs.readFile('/proc/meminfo', 'utf8').then((t) => Number(/SwapTotal:\s+(\d+)/.exec(t)?.[1] ?? 0) / 1024, () => 0)
+// 스왑(디스크를 메모리처럼 씀): 작은 서버(2GB)는 4분짜리 밴드 곡(약 1.5GB)도 빠듯해서, 켜질 때 스왑이 없으면 만들어 둠(ensureSwap).
+// 스왑으로 넘어가면 느려지므로 어림에는 절반만, 그것도 메모리 크기까지만 쳐 줌(2GB 서버 → 약 3.4GB: 피아노 28분 · 악기 7개 밴드 9분)
+let SWAP_MB = 0
+const readSwapMb = () => fs.readFile('/proc/meminfo', 'utf8').then((t) => Number(/SwapTotal:\s+(\d+)/.exec(t)?.[1] ?? 0) / 1024, () => 0)
+async function ensureSwap() {
+  try {
+    SWAP_MB = await readSwapMb()
+    if (SWAP_MB > 0 || process.env.SWAP_GB === '0' || process.getuid?.() !== 0) return
+    const gb = Number(process.env.SWAP_GB) || 8
+    const st = await fs.statfs('/')
+    const freeGb = (Number(st.bavail) * Number(st.bsize)) / 1e9
+    const have = await exists('/swapfile')
+    if (!have && freeGb < gb + 15) { log('스왑 안 만듦: 디스크 여유', Math.round(freeGb) + 'GB'); return }
+    const make = async (how) => {
+      if (how === 'dd') { await fs.rm('/swapfile', { force: true }); await run('dd', ['if=/dev/zero', 'of=/swapfile', 'bs=1M', `count=${gb * 1024}`, 'status=none'], { timeout: 1800000 }) }
+      else await run('fallocate', ['-l', `${gb}G`, '/swapfile'])
+      await fs.chmod('/swapfile', 0o600)
+      await run('mkswap', ['/swapfile'])
+    }
+    if (!have) await make('fallocate')
+    try { await run('swapon', ['/swapfile']) } catch { await make('dd'); await run('swapon', ['/swapfile']) }
+    SWAP_MB = await readSwapMb()
+    log('스왑 켬', Math.round(SWAP_MB) + 'MB')
+  } catch (e) { log('스왑 켜기 실패', String(e.stderr || e.message).slice(0, 200)) }
+}
 function renderFits(seconds, instruments) {
-  const need = renderNeedMb(seconds, instruments), have = Math.round((os.totalmem() / 1048576) * MEM_SHARE + SWAP_MB * 0.5)
+  const ram = os.totalmem() / 1048576
+  const need = renderNeedMb(seconds, instruments), have = Math.round(ram * MEM_SHARE + Math.min(SWAP_MB, ram) * 0.5)
   return { ok: need <= have, need, have }
 }
 class MemError extends Error {}
@@ -384,8 +408,8 @@ function checkMem(midi, instruments) {
   if (!fit.ok) throw new MemError(`메모리 부족: ${Math.round(ms.noteSec / 60)}분 · 악기 ${Math.max(1, instruments || ms.chans)} → 약 ${fit.need}MB 필요(쓸 수 있는 것 ${fit.have}MB)`)
   return ms
 }
-// 렌더 시간 제한: 작은 서버 30분, 코어가 8개 이상이면(잠깐 키운 큰 서버) 3시간 — 긴 연습곡 모음
-const RENDER_TIMEOUT = (os.cpus().length >= 8 ? 180 : 30) * 60000
+// 렌더 시간 제한: 작은 서버 60분(스왑을 쓰면 느려짐), 코어가 8개 이상이면(잠깐 키운 큰 서버) 3시간 — 긴 연습곡 모음
+const RENDER_TIMEOUT = (os.cpus().length >= 8 ? 180 : 60) * 60000
 async function midiToMp3Modu(work, cfg = MODU_RENDER_CFG) {
   // 6분 곡이 2코어에서 약 1.5~5분 — 넉넉히 30분
   // 스템 앞 1초 무음(--stems-lead 1): 사이트 믹서가 소리를 끈 채 먼저 돌려 악기끼리 맞춘 뒤 켬 — 곡 맨 앞에서도(대표 12/14 시작 싱크)
@@ -1201,5 +1225,6 @@ async function wakeStems() {
 setInterval(() => { wakeStems().catch(() => {}) }, 30000)
 
 log('변환 서버 시작, MuseScore:', MSCORE, FIX_VBR ? `· CBR 바꾸기 켜짐(동시에 ${FIX_PAR}, ${FIX_KBPS}k)` : '')
+await ensureSwap()
 ensureRender().catch(e => log('새 렌더러 확인 실패', e.message))
 recover().catch(e => log('복구 확인 실패', e.message)).finally(() => { tick(); setInterval(tick, INTERVAL) })
