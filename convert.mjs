@@ -408,6 +408,37 @@ function checkMem(midi, instruments) {
   if (!fit.ok) throw new MemError(`메모리 부족: ${Math.round(ms.noteSec / 60)}분 · 악기 ${Math.max(1, instruments || ms.chans)} → 약 ${fit.need}MB 필요(쓸 수 있는 것 ${fit.have}MB)`)
   return ms
 }
+// 보관함 파일 한 개 한도는 50MB — 반복을 바로 펼친 아주 긴 연습곡 모음(1시간 50분~3시간 24분)은 128k로 만들면 넘어서
+// 올리지 못했음(12/15 'The object exceeded the maximum allowed size' 4개). 48MiB 안에 들도록 그 파일만 비트레이트를 낮춤(lame CBR 단계에서).
+// 52분이 안 되는 보통 곡은 그대로(128k·160k). 스템은 모두 길이가 같아 같은 값이 나옴(악기끼리 프레임 자리 같음)
+const MP3_MAX = 48 * 1024 * 1024
+const CBR_STEPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160]
+async function wavSeconds(file) {
+  const fh = await fs.open(file, 'r')
+  try {
+    const buf = Buffer.alloc(4096)
+    const { bytesRead } = await fh.read(buf, 0, 4096, 0)
+    let i = 12, byteRate = 0, dataLen = 0
+    while (i + 8 <= bytesRead) {
+      const id = buf.toString('ascii', i, i + 4), len = buf.readUInt32LE(i + 4)
+      if (id === 'fmt ') byteRate = buf.readUInt32LE(i + 16)
+      if (id === 'data') { dataLen = len; break }
+      i += 8 + len + (len & 1)
+    }
+    if (!byteRate) return 0
+    const { size } = await fh.stat()
+    return Math.max(dataLen, size - i - 8) / byteRate // 4GB 넘는 WAV는 길이 칸이 넘쳐서 파일 크기로
+  } finally { await fh.close() }
+}
+async function fitKbps(wav, want) {
+  const sec = await wavSeconds(wav).catch(() => 0)
+  if (!sec) return String(want)
+  const cap = Math.floor(MP3_MAX * 8 / sec / 1000)
+  if (cap >= want) return String(want)
+  const k = [...CBR_STEPS].reverse().find((b) => b <= cap) ?? 32
+  log('긴 소리: 비트레이트 낮춤', `${Math.round(sec / 60)}분 · ${want}k → ${k}k`)
+  return String(k)
+}
 // 렌더 시간 제한: 작은 서버 60분(스왑을 쓰면 느려짐), 코어가 8개 이상이면(잠깐 키운 큰 서버) 3시간 — 긴 연습곡 모음
 const RENDER_TIMEOUT = (os.cpus().length >= 8 ? 180 : 60) * 60000
 async function midiToMp3Modu(work, cfg = MODU_RENDER_CFG) {
@@ -420,13 +451,13 @@ async function midiToMp3Modu(work, cfg = MODU_RENDER_CFG) {
   const multi = groups.length >= 2
   // 고정 비트레이트(CBR)로 — 가변(VBR, -V)이면 브라우저가 중간으로 옮길 때 자리를 어림짐작해서 실제 소리가 최대 1~2초 어긋남
   // (2026-12-14 대표 "재생을 처음 시작하는 음들의 싱크가 안맞고, 악보 역시 싱크를 따라가지 못하는" → 재 보니 VBR −678~+171ms·악기마다 다름, CBR 0~27ms)
-  await run('lame', ['--quiet', '--cbr', '-b', multi ? '160' : '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 1800000 })
+  await run('lame', ['--quiet', '--cbr', '-b', await fitKbps(path.join(work, 'score.wav'), multi ? 160 : 128), 'score.wav', 'score.mp3'], { cwd: work, timeout: 1800000 })
   await fs.rm(path.join(work, 'score.wav'), { force: true })
   const stems = []
   for (const g of groups) {
     const w = path.join(work, 'stems', `${g}.wav`)
     if (multi) {
-      await run('lame', ['--quiet', '--cbr', '-b', '128', w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 1800000 }) // 스템은 모두 같은 비트레이트(같은 프레임 자리 → 옮겨도 서로 같음)
+      await run('lame', ['--quiet', '--cbr', '-b', await fitKbps(w, 128), w, path.join(work, 'stems', `${g}.mp3`)], { cwd: work, timeout: 1800000 }) // 스템은 모두 같은 비트레이트(같은 프레임 자리 → 옮겨도 서로 같음)
       stems.push(g)
     }
     await fs.rm(w, { force: true })
@@ -439,7 +470,7 @@ async function midiToMp3(work) {
   // 시간 제한 30분(전에는 5분 — 1시간 넘는 연습곡 모음이 걸려 MuseScore MP3로 넘어갔고 그것도 잘렸음). 실패하면 만들다 만 파일을 지움
   try {
     await run('fluidsynth', ['-ni', '-g', '0.8', '-r', '44100', '-F', 'score.wav', SF2, 'score.mid'], { cwd: work, timeout: 1800000, maxBuffer: 8 * 1024 * 1024 })
-    await run('lame', ['--quiet', '--cbr', '-b', '128', 'score.wav', 'score.mp3'], { cwd: work, timeout: 1800000 }) // CBR: 위 midiToMp3Modu 설명 참고(VBR은 중간 재생이 어긋남)
+    await run('lame', ['--quiet', '--cbr', '-b', await fitKbps(path.join(work, 'score.wav'), 128), 'score.wav', 'score.mp3'], { cwd: work, timeout: 1800000 }) // CBR: 위 midiToMp3Modu 설명 참고(VBR은 중간 재생이 어긋남)
   } catch (e) { await fs.rm(path.join(work, 'score.mp3'), { force: true }); throw e } finally { await fs.rm(path.join(work, 'score.wav'), { force: true }) }
 }
 
