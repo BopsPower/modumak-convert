@@ -761,7 +761,7 @@ async function oldSeconds(mp3Path) {
 }
 // 이 악보를 어떤 소리로 만들지 정함: 악기·톤 고르기 규칙(convert_ctl 'inst_rules')이 켜져 있으면 그것으로(악보마다 설정 파일을 만들어 렌더러에 넘김),
 // 아니면 렌더러 자동 배정(소리 번호·이름)으로. 새로 올린 악보(phaseAudio)와 기존 악보 바꾸기(resoundOne)가 같이 씀.
-async function planRender(id, work, midi = null) {
+async function planRender(id, work, midi = null, dry = false) {
   const rules = await instRules()
   if (!rules?.on) {
     const v = moduVerdict(await moduPlan(work))
@@ -770,7 +770,7 @@ async function planRender(id, work, midi = null) {
   const info = midiInfo(midi ?? await fs.readFile(path.join(work, 'score.mid')))
   if (!info) throw new Error('MIDI를 읽지 못함')
   const { instruments, silent, ...plan } = instPlan(info, (await scoreCtx([id])).get(id), rules, await moduPresets())
-  await sb.from('score_midi_info').upsert({ score_id: id, info, plan, plan_at: new Date().toISOString() })
+  if (!dry) await sb.from('score_midi_info').upsert({ score_id: id, info, plan, plan_at: new Date().toISOString() })
   if (plan.verdict !== 'ok') return { ok: false, why: plan.verdict }
   const base = JSON.parse(await fs.readFile(MODU_RENDER_CFG, 'utf8'))
   delete base.auto // 채널은 모두 위에서 정함(자동 배정이 켜져 있으면 쌍둥이 채널까지 소리 냄)
@@ -1261,5 +1261,37 @@ await ensureSwap()
 await setStatus({ boot: { at: new Date().toISOString(), code: await run('git', ['rev-parse', '--short', 'HEAD']).then((r) => r.stdout.trim(), () => '?'), ramMb: Math.round(os.totalmem() / 1048576), swapMb: Math.round(SWAP_MB), root: process.getuid?.() === 0, fitMb: renderFits(0, 1).have, timeoutMin: RENDER_TIMEOUT / 60000 } })
 ensureRender().catch(e => log('새 렌더러 확인 실패', e.message))
 // 새 소리 파일을 구글 저장소로 복사(대표 12/26) — VM 메타데이터 copyout이 있을 때만 일함. 읽기만 하고, 따로 도는 프로그램이라 멈춰도 변환에는 영향 없음
+// 자가 점검(대표 12/26 "켠 뒤에 원래 하던 소리 만들기가 잘 되는지 먼저 확인해 줘"): VM 메타데이터 selfcheck = 악보 id(쉼표로 여럿).
+// 원본 악보를 받아 소리 단계와 같은 순서(MuseScore → 악기 고르기 → 새 렌더러 → MP3)로 임시 폴더에만 만들어 봄 — DB·보관함에는 아무것도 쓰지 않음.
+// 결과는 직렬 포트 1에 'selfcheck' 줄로. 지금 사이트에 있는 소리의 크기(= 길이)와 견줌
+let checkLast = ''
+async function selfCheck() {
+  const say = async (...a) => { log('selfcheck', ...a); await fs.appendFile('/dev/ttyS0', `selfcheck ${new Date().toISOString()} ${a.join(' ')}\r\n`).catch(() => {}) }
+  const m = await fetch('http://metadata.google.internal/computeMetadata/v1/instance/attributes/selfcheck', { headers: { 'Metadata-Flavor': 'Google' }, signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? r.text() : ''), () => '')
+  const v = m.trim()
+  if (!v || v === checkLast) return
+  checkLast = v
+  for (const id of v.split(',').map((x) => x.trim()).filter((x) => /^[0-9a-f-]{36}$/.test(x)).slice(0, 5)) {
+    const work = await fs.mkdtemp(path.join(os.tmpdir(), 'chk-'))
+    const t0 = Date.now()
+    try {
+      const { data: s } = await sb.from('scores').select('id, title, composer, file_path, major, mp3_path').eq('id', id).maybeSingle()
+      if (!s) throw new Error('악보 없음')
+      if (!(await hasModu())) throw new Error('새 렌더러 없음')
+      const { inName } = await prepare(s, work, { repeats: true })
+      const errs = await exportAll(inName, ['score.mpos', 'score.mid'], work)
+      const bars = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }]).measures.length
+      const pr = await planRender(id, work, null, true)
+      if (!pr.ok) throw new Error('악기 고르기: ' + pr.why)
+      const r = await midiToMp3Modu(work, pr.cfg)
+      const size = (await fs.stat(path.join(work, 'score.mp3'))).size
+      const { data: ls } = await sb.storage.from('scores').list(path.posix.dirname(s.mp3_path), { limit: 100 })
+      const now = (ls ?? []).find((x) => x.name === path.posix.basename(s.mp3_path))?.metadata?.size
+      await say('성공', id.slice(0, 8), `마디 ${bars}`, `악기 ${pr.n}(${pr.picked ?? '-'})`, `스템 ${r.stems.length}`, `MP3 ${size}바이트`, `사이트 것 ${now}바이트`, `${Math.round((Date.now() - t0) / 1000)}초`, errs.length ? '경고 ' + errs.join(' | ').slice(0, 200) : '')
+    } catch (e) { await say('실패', id.slice(0, 8), String(e.message).slice(0, 300)) } finally { await fs.rm(work, { recursive: true, force: true }) }
+  }
+  await say('끝')
+}
+setInterval(() => { selfCheck().catch((e) => log('자가 점검 오류', e.message)) }, 30000)
 spawn(process.execPath, ['copyout.mjs'], { stdio: 'inherit' }).on('error', (e) => log('복사 프로그램을 켜지 못함', e.message))
 recover().catch(e => log('복구 확인 실패', e.message)).finally(() => { tick(); setInterval(tick, INTERVAL) })
