@@ -6,7 +6,7 @@
 //   → 악보마다 소리·마디 시각만 먼저 만들어 'done', PDF·MIDI(관리자·유료 인쇄용)는 줄이 비었을 때. 쪽 그림(PNG)은 안 만듦
 import { createClient } from '@supabase/supabase-js'
 import WebSocket from 'ws'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -1260,4 +1260,6 @@ await ensureSwap()
 // 서버 상태를 DB에 남김(SQL 편집기에서 봄 — convert_ctl 'render'): 켜진 때·코드 판·메모리·스왑·새 소리가 들어가는 한도
 await setStatus({ boot: { at: new Date().toISOString(), code: await run('git', ['rev-parse', '--short', 'HEAD']).then((r) => r.stdout.trim(), () => '?'), ramMb: Math.round(os.totalmem() / 1048576), swapMb: Math.round(SWAP_MB), root: process.getuid?.() === 0, fitMb: renderFits(0, 1).have, timeoutMin: RENDER_TIMEOUT / 60000 } })
 ensureRender().catch(e => log('새 렌더러 확인 실패', e.message))
+// 새 소리 파일을 구글 저장소로 복사(대표 12/26) — VM 메타데이터 copyout이 있을 때만 일함. 읽기만 하고, 따로 도는 프로그램이라 멈춰도 변환에는 영향 없음
+spawn(process.execPath, ['copyout.mjs'], { stdio: 'inherit' }).on('error', (e) => log('복사 프로그램을 켜지 못함', e.message))
 recover().catch(e => log('복구 확인 실패', e.message)).finally(() => { tick(); setInterval(tick, INTERVAL) })
