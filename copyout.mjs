@@ -1,6 +1,7 @@
 // 새 소리(scores.snd = 'modu1') 악보의 파일을 구글 저장소(버킷)로 복사 — 대표 12/26 "모두플레이(학원)로 악보 소리를 클라우드끼리 옮기려고 해. 내가 허락한 일이야"
 // - DB·보관함의 원래 파일은 읽기만 함(쓰는 코드가 없음). 넣는 것: <악보 id>/score.mp3 · measures.json · stems/*.mp3
 // - 켜기: VM 커스텀 메타데이터 copyout = 버킷 이름 (먼저 넣을 악보: copyout-first = id 앞 8자를 쉼표로, copyout-only-first = 1이면 그것만). 없으면 아무 일도 안 함
+// - 30초마다 메타데이터를 다시 봄 → 서버를 끄지 않고 '먼저 넣을 것만' → '나머지'로 이어 갈 수 있음. 값이 바뀔 때마다 한 번씩 돎
 // - 이미 들어간 파일(크기 같음)은 건너뜀 → 다시 켜도 이어서. 진행은 직렬 포트 1에 'copyout' 줄로 남음
 import { createClient } from '@supabase/supabase-js'
 import { createHash } from 'node:crypto'
@@ -15,10 +16,7 @@ const PAR = 6
 // 버킷 안 이름은 이 꼴만(다른 파일이 섞이지 않게)
 const NAME = /^[0-9a-f-]{36}\/(score\.mp3|measures\.json|stems\/[a-z]+\.mp3)$/
 
-const bucket = await meta('attributes/copyout').catch(() => '')
-if (!/^[a-z0-9][a-z0-9-]{2,62}$/.test(bucket)) process.exit(0)
-const first = (await meta('attributes/copyout-first')).split(',').map((x) => x.trim()).filter((x) => /^[0-9a-f]{8}$/.test(x))
-const onlyFirst = (await meta('attributes/copyout-only-first')) === '1'
+let bucket = '', first = [], onlyFirst = false
 const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, { auth: { persistSession: false }, realtime: { transport: WebSocket } })
 
 let tok = '', tokEnd = 0
@@ -62,7 +60,7 @@ async function scoresList() {
 }
 
 let files = 0, bytes = 0, skipped = 0
-const bad = []
+let bad = []
 async function put(have, name, src, size, type) {
   if (!NAME.test(name)) throw new Error('이름이 이상함 ' + name)
   if (size != null && have.get(name) === size) { skipped++; return }
@@ -92,20 +90,34 @@ async function one(have, s) {
   if (s.stems?.length) for (const [n, size] of await ls(`${dir}/stems`)) if (/^[a-z]+\.mp3$/.test(n) && n !== 'score.mp3') await put(have, `${s.id}/stems/${n}`, `${dir}/stems/${n}`, size, 'audio/mpeg')
 }
 
-try {
-  const [have, rows] = [await listBucket(), await scoresList()]
-  await say('시작', bucket, '악보', rows.length, '이미 있는 파일', have.size)
-  let i = 0, done = 0, stop = false
-  await Promise.all(Array.from({ length: PAR }, async () => {
-    while (i < rows.length && !stop) {
-      const s = rows[i++]
-      try { await one(have, s) } catch (e) { bad.push(`${s.id} ${e.message}`); if (/쓰기 403/.test(e.message)) stop = true }
-      if (++done === first.length || done % 250 === 0) await say('진행', `${done}/${rows.length}`, '파일', files, `${(bytes / 1e9).toFixed(2)}GB`, '건너뜀', skipped, '문제', bad.length)
-    }
-  }))
-  const end = await listBucket()
-  const k = (re) => [...end.keys()].filter((n) => re.test(n)).length
-  await say(stop ? '멈춤(쓰기 권한 없음)' : '끝', '악보', k(/\/score\.mp3$/), 'measures', k(/\/measures\.json$/), 'stems', k(/\/stems\//), '전체 파일', end.size, '용량', [...end.values()].reduce((a, b) => a + b, 0), '문제', bad.length)
-  for (const b of bad.slice(0, 60)) await say('문제', b)
-} catch (e) { await say('실패', e.message) }
-process.exit(0)
+async function runOnce() {
+  files = 0; bytes = 0; skipped = 0; bad = []
+  try {
+    const [have, rows] = [await listBucket(), await scoresList()]
+    await say('시작', bucket, '악보', rows.length, '이미 있는 파일', have.size)
+    let i = 0, done = 0, stop = false
+    await Promise.all(Array.from({ length: PAR }, async () => {
+      while (i < rows.length && !stop) {
+        const s = rows[i++]
+        try { await one(have, s) } catch (e) { bad.push(`${s.id} ${e.message}`); if (/쓰기 403/.test(e.message)) stop = true }
+        if (++done === first.length || done % 250 === 0) await say('진행', `${done}/${rows.length}`, '파일', files, `${(bytes / 1e9).toFixed(2)}GB`, '건너뜀', skipped, '문제', bad.length)
+      }
+    }))
+    const end = await listBucket()
+    const k = (re) => [...end.keys()].filter((n) => re.test(n)).length
+    await say(stop ? '멈춤(쓰기 권한 없음)' : '끝', '악보', k(/\/score\.mp3$/), 'measures', k(/\/measures\.json$/), 'stems', k(/\/stems\//), '전체 파일', end.size, '용량', [...end.values()].reduce((a, b) => a + b, 0), '문제', bad.length)
+    for (const b of bad.slice(0, 60)) await say('문제', b)
+  } catch (e) { await say('실패', e.message) }
+}
+
+for (let last = ''; ;) {
+  try {
+    bucket = await meta('attributes/copyout')
+    first = (await meta('attributes/copyout-first')).split(',').map((x) => x.trim()).filter((x) => /^[0-9a-f]{8}$/.test(x))
+    onlyFirst = (await meta('attributes/copyout-only-first')) === '1'
+    const key = [bucket, first, onlyFirst].join('|')
+    if (/^[a-z0-9][a-z0-9-]{2,62}$/.test(bucket) && key !== last) { last = key; await runOnce() }
+  } catch { /* 메타데이터를 못 읽으면 다음에 다시 */ }
+  if (process.env.COPYOUT_ONCE) process.exit(0)
+  await sleep(30000)
+}
