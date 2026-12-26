@@ -56,6 +56,32 @@ function tempoMap({ div, tracks }) {
 }
 /** measures.json의 마디 시각 → 소리에서 실제로 연주된 순서 [{ t, i }] */
 export const playedOrder = (mj) => (mj?.measures ?? []).flatMap((m, i) => (m.t ?? []).map((t) => ({ t, i }))).sort((a, b) => a.t - b.t)
+/** MusicXML 첫 파트의 여러 마디 쉼표 [[마디 번호(0부터), 몇 마디]] */
+export function multiRests(xml) {
+  const part = /<part(?=[\s>])[^>]*>[\s\S]*?<\/part>/.exec(xml)?.[0] ?? ''
+  return (part.match(/<measure(?=[\s>])[^>]*?(?:\/>|>[\s\S]*?<\/measure>)/g) ?? [])
+    .map((m, i) => [i, Number(/<multiple-rest\b[^>]*>\s*(\d+)\s*<\/multiple-rest>/.exec(m)?.[1] ?? 0)]).filter((x) => x[1] > 1)
+}
+/**
+ * MuseScore는 여러 마디 쉼표를 마디 하나로 셈 → 악보의 마디 수(n)대로 다시 나눔(쉼표라 똑같이 나누면 됨).
+ * 나눈 마디 수가 n과 안 맞으면 null(그 악보는 손대지 않음)
+ */
+export function expandRests(mj, rests, n) {
+  const seq = playedOrder(mj)
+  if (!seq.length || mj.measures.length + rests.reduce((a, [, k]) => a + k - 1, 0) !== n) return null
+  const len = new Map(rests)
+  const first = [] // 악보에서의 첫 마디 번호
+  let at = 0
+  mj.measures.forEach((_, i) => { first[i] = at; at += len.get(at) ?? 1 })
+  if (at !== n) return null
+  const measures = Array.from({ length: n }, (_, i) => ({ i, t: [] }))
+  const bar = (seq.at(-1).t - seq[0].t) / Math.max(1, seq.length - 1) // 맨 끝이 여러 마디 쉼표일 때만 쓰는 어림값
+  seq.forEach((x, k) => {
+    const N = len.get(first[x.i]) ?? 1, d = k + 1 < seq.length ? seq[k + 1].t - x.t : bar * N
+    for (let j = 0; j < N; j++) measures[first[x.i] + j].t.push(Math.round((x.t + (d * j) / N) * 1e6) / 1e6)
+  })
+  return { ...mj, measures }
+}
 /** 두 순서가 같은지 */
 export const sameOrder = (seq, order) => seq.length === order.length && order.every((x, k) => seq[k].i === x)
 

@@ -13,7 +13,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { wavShift, mp3Kind } from './wavshift.mjs'
 import { fixOrphanRepeats, midiSeconds, renderNeedMb, repeatInfo } from './scorefix.mjs'
-import { playedOrder, reorder, sameOrder } from './reorder.mjs'
+import { expandRests, multiRests, playedOrder, reorder, sameOrder } from './reorder.mjs'
 
 const run = promisify(execFile)
 const SUPABASE_URL = process.env.SUPABASE_URL
@@ -479,12 +479,20 @@ async function midiToMp3(work) {
 // MuseScore는 D.S.·D.C.·코다를 따라가지 않는 악보가 있어 소리가 악보보다 짧거나 순서가 다름. 실제 순서(scores.ss_marks.o)가 저장된 악보는
 // MIDI를 마디째 그 순서로 이어 붙여(reorder.mjs) 새로 연주하고, 마디 시각(measures.json)에 order:'ss'를 적음 → 사이트가 그 순서로 따라감.
 // 순서가 이미 같거나, 저장된 순서가 없거나, 마디 수가 다르면(악보를 바꾼 뒤 등) 손대지 않음(null). 못 이으면 { why }
+// 여러 마디 쉼표(MuseScore는 한 마디로 셈)가 있는 악보는 악보의 마디 수대로 나눠 놓고 견줌
 async function toScoreOrder(id, midi, mj) {
   if (!mj?.measures?.length || mj.order === 'ss') return null
-  const { data, error } = await sb.from('scores').select('o:ss_marks->o, n:ss_marks->n').eq('id', id).maybeSingle()
+  const { data, error } = await sb.from('scores').select('file_path, o:ss_marks->o, n:ss_marks->n').eq('id', id).maybeSingle()
   if (error) throw new Error('연주 순서 읽기 실패: ' + error.message)
   const o = data?.o
-  if (!Array.isArray(o) || !o.length || (data.n != null && Number(data.n) !== mj.measures.length)) return null
+  if (!Array.isArray(o) || !o.length) return null
+  if (data.n != null && Number(data.n) !== mj.measures.length) {
+    if (!/\.(musicxml|xml)$/i.test(data.file_path ?? '') || Number(data.n) < mj.measures.length) return null
+    const { data: b } = await sb.storage.from('scores').download(data.file_path)
+    const wide = b && expandRests(mj, multiRests(await b.text()), Number(data.n))
+    if (!wide) return null
+    mj = wide
+  }
   if (sameOrder(playedOrder(mj), o)) return null
   return reorder(midi, mj, o)
 }
