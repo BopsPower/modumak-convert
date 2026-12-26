@@ -13,6 +13,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { wavShift, mp3Kind } from './wavshift.mjs'
 import { fixOrphanRepeats, midiSeconds, renderNeedMb, repeatInfo } from './scorefix.mjs'
+import { playedOrder, reorder, sameOrder } from './reorder.mjs'
 
 const run = promisify(execFile)
 const SUPABASE_URL = process.env.SUPABASE_URL
@@ -474,6 +475,20 @@ async function midiToMp3(work) {
   } catch (e) { await fs.rm(path.join(work, 'score.mp3'), { force: true }); throw e } finally { await fs.rm(path.join(work, 'score.wav'), { force: true }) }
 }
 
+// ── 소리를 악보의 실제 연주 순서로 (2026-12-27, 대표 12/26 "every breath you take … 악보와 음원이 안맞아" → 12/27 "좋아") ──
+// MuseScore는 D.S.·D.C.·코다를 따라가지 않는 악보가 있어 소리가 악보보다 짧거나 순서가 다름. 실제 순서(scores.ss_marks.o)가 저장된 악보는
+// MIDI를 마디째 그 순서로 이어 붙여(reorder.mjs) 새로 연주하고, 마디 시각(measures.json)에 order:'ss'를 적음 → 사이트가 그 순서로 따라감.
+// 순서가 이미 같거나, 저장된 순서가 없거나, 마디 수가 다르면(악보를 바꾼 뒤 등) 손대지 않음(null). 못 이으면 { why }
+async function toScoreOrder(id, midi, mj) {
+  if (!mj?.measures?.length || mj.order === 'ss') return null
+  const { data, error } = await sb.from('scores').select('o:ss_marks->o, n:ss_marks->n').eq('id', id).maybeSingle()
+  if (error) throw new Error('연주 순서 읽기 실패: ' + error.message)
+  const o = data?.o
+  if (!Array.isArray(o) || !o.length || (data.n != null && Number(data.n) !== mj.measures.length)) return null
+  if (sameOrder(playedOrder(mj), o)) return null
+  return reorder(midi, mj, o)
+}
+
 // 소리 단계(빠른 공개): 소리(MP3) + 마디 시각(measures.json) → 'done'. 작업 폴더는 바로 지움(수천 개 줄 서도 디스크가 안 참)
 async function phaseAudio(score) {
   const id = score.id
@@ -494,6 +509,21 @@ async function phaseAudio(score) {
     if (FLUID === null) { FLUID = await hasFluid(); log('소리 만들기 방식', FLUID ? 'FluidSynth(MIDI → MP3)' : 'MuseScore MP3') }
     if (MODU === null) { MODU = await hasModu(); log('새 렌더러', MODU ? `켜짐(${MODU_RENDER})` : '없음 — FluidSynth') }
     const errors = await exportAll(inName, FLUID || MODU ? ['score.mpos', 'score.mid'] : ['score.mpos', 'score.mp3'], work)
+    // 마디 시각을 먼저 만들고, 소리가 악보의 되돌이를 건너뛰는 악보면 MIDI를 악보 순서로 이어 붙임(소리는 아래에서 그 MIDI로 만듦)
+    let mj = null
+    if (await exists(path.join(work, 'score.mpos'))) {
+      try {
+        mj = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }])
+        mj.coords = false // 화면은 SVG가 그림 → 좌표는 안 씀, 마디 시각(t)만 씀
+      } catch (e) { errors.push('measures: ' + e.message) }
+    }
+    if (mj && (await exists(path.join(work, 'score.mid')))) {
+      try {
+        const ro = await toScoreOrder(id, await fs.readFile(path.join(work, 'score.mid')), mj)
+        if (ro?.midi) { await fs.writeFile(path.join(work, 'score.mid'), ro.midi); mj = ro.mj; log('악보 순서로 이음', id, `${ro.bars}마디 · ${ro.segs}토막 · ${ro.seconds.toFixed(0)}초`) }
+        else if (ro?.why) log('악보 순서로 못 이음', id, ro.why)
+      } catch (e) { errors.push('order: ' + String(e.message).split('\n')[0]) }
+    }
     let stems = []
     let snd = null // 소리 표시(modu-lms supabase/157_resound.sql): modu1 = 새 소리, keep:… = 예전 소리 그대로 두는 악기, fail:… = 새 소리 실패
     if (MODU && (await exists(path.join(work, 'score.mid')))) {
@@ -514,7 +544,9 @@ async function phaseAudio(score) {
     if (!(await exists(path.join(work, 'score.mp3')))) {
       // FluidSynth가 안 되면 MuseScore로 한 번 더. 시간 제한에 걸리면 만들다 만(앞부분만 있는) 파일이 남으므로 지움
       // — 전에는 그 잘린 파일이 그대로 올라갔음(하농·체르니 모음 7개, 2026-12-15 찾음)
-      try { await mscore(['-o', 'score.mp3', inName], work) } catch (e) { errors.push('score.mp3: ' + e.message.split('\n')[0]); await fs.rm(path.join(work, 'score.mp3'), { force: true }) }
+      // 악보 순서로 이은 MIDI가 있으면 뮤즈스코어 소리는 순서가 다르므로 쓰지 않음
+      if (mj?.order === 'ss') errors.push('악보 순서로 이은 소리를 만들지 못함')
+      else try { await mscore(['-o', 'score.mp3', inName], work) } catch (e) { errors.push('score.mp3: ' + e.message.split('\n')[0]); await fs.rm(path.join(work, 'score.mp3'), { force: true }) }
     }
     const files = await fs.readdir(work)
     if (!files.includes('score.mp3')) throw new Error('소리 파일 없음: ' + errors.join(' | '))
@@ -531,10 +563,8 @@ async function phaseAudio(score) {
     if (files.includes('score.mid')) patch.midi_path = `${base}/score.mid`
     // MP3 형식 표시(156_mp3_cbr.sql): 고정 비트레이트면 'cbr', 아니면(뮤즈스코어가 직접 만든 것 등) 비워 둬서 아래 'CBR 바꾸기'가 나중에 손봄
     try { patch.mp3_fmt = mp3Kind(await fs.readFile(path.join(work, 'score.mp3'))) === 'cbr' ? 'cbr' : null } catch { patch.mp3_fmt = null }
-    if (files.includes('score.mpos')) {
+    if (mj) {
       try {
-        const mj = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }])
-        mj.coords = false // 화면은 SVG가 그림 → 좌표는 안 씀, 마디 시각(t)만 씀
         await fs.writeFile(path.join(work, 'measures.json'), JSON.stringify(mj))
         await upload(`${base}/measures.json`, path.join(work, 'measures.json'), 'application/json')
         patch.measures_path = `${base}/measures.json`
@@ -778,22 +808,59 @@ async function planRender(id, work, midi = null, dry = false) {
   await fs.writeFile(cfg, JSON.stringify({ ...base, presets: path.join(path.dirname(MODU_RENDER_CFG), 'presets.json'), instruments }))
   return { ok: true, cfg, quiet: silent ?? [], picked: Object.values(plan.ch).map((x) => String(x).split(' ')[0]).join(','), n: instruments.length }
 }
+// 악보 순서로 이어야 하는 악보인지 보고, 맞으면 이은 MIDI·마디 시각을 돌려줌(toScoreOrder 설명 참고). measures.json은 소리와 짝인 파일
+async function orderedMidi(s, midi) {
+  const { data: r } = await sb.from('scores').select('measures_path, stems').eq('id', s.id).maybeSingle()
+  if (!r?.measures_path) return null
+  const { data: blob } = await sb.storage.from('scores').download(r.measures_path)
+  if (!blob) return null
+  const ro = await toScoreOrder(s.id, midi, JSON.parse(await blob.text()))
+  if (ro?.why) throw new Error('악보 순서로 못 이음: ' + ro.why)
+  return ro ? { ...ro, measuresPath: r.measures_path, hadStems: !!r.stems?.length } : null
+}
+// 악보 순서로 바꾸기 전의 파일을 한 번만 옆에 남겨 둠(되돌릴 때: before-order/ 안의 것을 제자리로)
+async function keepBefore(base) {
+  const box = sb.storage.from('scores')
+  // 이미 남긴 파일은 건너뜀(남기기가 모두 끝난 뒤에만 새 파일을 올리므로, 중간에 끊겼다 다시 해도 옛 파일이 새 파일로 덮이지 않음)
+  const [{ data: h1 }, { data: h2 }] = await Promise.all([box.list(`${base}/before-order`, { limit: 100 }), box.list(`${base}/before-order/stems`, { limit: 20 })])
+  const had = new Set([...(h1 ?? []).map((x) => x.name), ...(h2 ?? []).map((x) => `stems/${x.name}`)])
+  const { data: top } = await box.list(base, { limit: 100 })
+  const { data: st } = await box.list(`${base}/stems`, { limit: 20 })
+  const names = [...(top ?? []).map((x) => x.name).filter((n) => ['score.mp3', 'score.mid', 'measures.json'].includes(n)), ...(st ?? []).filter((x) => /\.mp3$/.test(x.name)).map((x) => `stems/${x.name}`)]
+  if (!names.includes('score.mp3') || !names.includes('measures.json')) throw new Error('예전 파일을 찾지 못해 바꾸지 않음')
+  for (const n of names) {
+    if (had.has(n)) continue
+    const { error } = await box.copy(`${base}/${n}`, `${base}/before-order/${n}`)
+    if (error) throw new Error(`예전 파일 남기기 실패(${n}): ` + error.message)
+  }
+}
 async function resoundOne(s) {
   const work = await fs.mkdtemp(path.join(rsTmpDir, 'rs-'))
   try {
     const { data: blob, error } = await sb.storage.from('scores').download(s.midi_path)
     if (error || !blob) throw new Error('MIDI 받기 실패: ' + (error?.message ?? '빈 파일'))
-    const midi = Buffer.from(await blob.arrayBuffer())
+    let midi = Buffer.from(await blob.arrayBuffer())
+    const ro = await orderedMidi(s, midi)
+    if (ro) midi = ro.midi
     await fs.writeFile(path.join(work, 'score.mid'), midi)
     const pr = await planRender(s.id, work, midi)
-    if (!pr.ok) { await markSnd(s.id, pr.why); return pr.why }
+    // 새 소리로 만들지 않는 악기(우쿨렐레 등)나 메모리가 모자란 긴 곡: 순서를 바꿀 것이 없으면 예전 그대로.
+    // 순서를 바꿔야 하면 예전과 같은 기본 소리로 — 단, 지금 믹서 소리가 있는 곡은 더 나빠지므로 그대로 두고 표시만(작업 공간에서 따로 만들어 올림)
+    let basic = pr.ok ? null : pr.why
+    if (pr.ok) try { checkMem(midi, pr.n) } catch (e) { if (!(e instanceof MemError)) throw e; if (!ro || ro.hadStems) { await markSnd(s.id, 'fail:mem'); return 'fail:mem ' + e.message } basic = 'fail:mem' }
+    if (basic && !ro) { await markSnd(s.id, basic); return basic }
     const { cfg, quiet, picked } = pr
-    try { checkMem(midi, pr.n) } catch (e) { if (!(e instanceof MemError)) throw e; await markSnd(s.id, 'fail:mem'); return 'fail:mem ' + e.message }
-    const oldSec = await oldSeconds(s.mp3_path)
-    const { stems, rep } = await midiToMp3Modu(work, cfg)
+    const oldSec = ro ? null : await oldSeconds(s.mp3_path)
+    if (basic) {
+      if (FLUID === null) FLUID = await hasFluid()
+      if (!FLUID) throw new Error('기본 소리를 만들 수 없음')
+      await midiToMp3(work)
+    }
+    const { stems, rep } = basic ? { stems: [], rep: { seconds: ro.seconds } } : await midiToMp3Modu(work, cfg)
     if (!rep || !(rep.seconds > 1)) throw new Error('렌더 요약 없음')
     const skipped = Object.keys(rep.skippedChannels ?? {}).filter((c) => !quiet.includes(Number(c)))
     if (skipped.length) throw new Error('소리를 못 낸 채널: ' + skipped.join(','))
+    if (ro && (rep.seconds < ro.seconds - 60 || rep.seconds > ro.seconds + 45)) throw new Error(`길이가 다름: 악보 순서 ${ro.seconds.toFixed(1)}초 · 새 ${rep.seconds.toFixed(1)}초`)
     const mp3 = await fs.readFile(path.join(work, 'score.mp3'))
     if (mp3Kind(mp3) !== 'cbr') throw new Error('만든 파일이 CBR이 아님')
     // 새 소리는 'MIDI 끝'까지는 반드시 나옴(렌더러가 보장). 예전 소리(FluidSynth)는 끝에 여운·빈 마디가 더 붙어 12~20초 긴 악보가 있어(피아노 4,000개 중 2개) 아래쪽은 10%까지 봐 줌
@@ -802,11 +869,17 @@ async function resoundOne(s) {
     if (!now || now.convert_status !== 'done' || now.mp3_path !== s.mp3_path || !sameTime(now.converted_at, s.converted_at) || (now.snd && now.snd !== 'want')) return '그사이 바뀜(건너뜀)'
     // 믹서용 소리 먼저 → 전체 소리 → 표시(중간에 끊겨도 전체 소리와 표시는 짝이 맞음)
     const base = path.posix.dirname(s.mp3_path)
+    if (ro) await keepBefore(base)
     for (const g of stems) await upload(`${base}/stems/${g}.mp3`, path.join(work, 'stems', `${g}.mp3`), 'audio/mpeg')
     const { error: e2 } = await sb.storage.from('scores').upload(s.mp3_path, mp3, { contentType: 'audio/mpeg', upsert: true })
     if (e2) throw new Error('올리기 실패: ' + e2.message)
-    await markSnd(s.id, 'modu1', { stems: stems.length ? [...stems, 'lead1000'] : null, mp3_fmt: 'cbr' })
-    return `새 소리 ${rep.seconds.toFixed(0)}초 · ${(mp3.length / 1e6).toFixed(1)}MB${stems.length ? ' · 믹서 ' + stems.join('+') : ''} · ${picked ?? Object.values(rep.auto ?? {}).map((x) => String(x).split(' ')[0]).join(',')}`
+    if (ro) { // 소리와 마디 시각은 짝 — 소리 바로 다음에
+      await fs.writeFile(path.join(work, 'measures.json'), JSON.stringify(ro.mj))
+      await upload(ro.measuresPath, path.join(work, 'measures.json'), 'application/json')
+      await upload(s.midi_path, path.join(work, 'score.mid'), 'audio/midi')
+    }
+    await markSnd(s.id, basic ?? 'modu1', { stems: stems.length ? [...stems, 'lead1000'] : null, mp3_fmt: 'cbr' })
+    return `새 소리 ${ro ? `(악보 순서 ${ro.bars}마디 · ${ro.segs}토막) ` : ''}${basic ? `기본 소리[${basic}] ` : ''}${rep.seconds.toFixed(0)}초 · ${(mp3.length / 1e6).toFixed(1)}MB${stems.length ? ' · 믹서 ' + stems.join('+') : ''} · ${picked ?? Object.values(rep.auto ?? {}).map((x) => String(x).split(' ')[0]).join(',')}`
   } finally { await fs.rm(work, { recursive: true, force: true }) }
 }
 // 작업 폴더: 메모리(/dev/shm)에 넉넉히 자리가 있으면 거기(큰 서버에서 디스크가 병목이 되지 않게), 아니면 디스크
@@ -1280,14 +1353,17 @@ async function selfCheck() {
       if (!(await hasModu())) throw new Error('새 렌더러 없음')
       const { inName } = await prepare(s, work, { repeats: true })
       const errs = await exportAll(inName, ['score.mpos', 'score.mid'], work)
-      const bars = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }]).measures.length
+      const mj = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }])
+      const bars = mj.measures.length
+      const ro = await toScoreOrder(id, await fs.readFile(path.join(work, 'score.mid')), mj)
+      if (ro?.midi) await fs.writeFile(path.join(work, 'score.mid'), ro.midi)
       const pr = await planRender(id, work, null, true)
       if (!pr.ok) throw new Error('악기 고르기: ' + pr.why)
       const r = await midiToMp3Modu(work, pr.cfg)
       const size = (await fs.stat(path.join(work, 'score.mp3'))).size
       const { data: ls } = await sb.storage.from('scores').list(path.posix.dirname(s.mp3_path), { limit: 100 })
       const now = (ls ?? []).find((x) => x.name === path.posix.basename(s.mp3_path))?.metadata?.size
-      await say('성공', id.slice(0, 8), `마디 ${bars}`, `악기 ${pr.n}(${pr.picked ?? '-'})`, `스템 ${r.stems.length}`, `MP3 ${size}바이트`, `사이트 것 ${now}바이트`, `${Math.round((Date.now() - t0) / 1000)}초`, errs.length ? '경고 ' + errs.join(' | ').slice(0, 200) : '')
+      await say('성공', id.slice(0, 8), `마디 ${bars}`, ro ? `악보 순서 ${ro.why ?? `${ro.bars}마디·${ro.segs}토막·${ro.seconds.toFixed(0)}초`}` : '순서 그대로', `악기 ${pr.n}(${pr.picked ?? '-'})`, `스템 ${r.stems.length}`, `MP3 ${size}바이트`, `사이트 것 ${now}바이트`, `${Math.round((Date.now() - t0) / 1000)}초`, errs.length ? '경고 ' + errs.join(' | ').slice(0, 200) : '')
     } catch (e) { await say('실패', id.slice(0, 8), String(e.message).slice(0, 300)) } finally { await fs.rm(work, { recursive: true, force: true }) }
   }
   await say('끝')
