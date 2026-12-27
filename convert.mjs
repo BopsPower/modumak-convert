@@ -14,6 +14,7 @@ import { promisify } from 'node:util'
 import { wavShift, mp3Kind } from './wavshift.mjs'
 import { fixOrphanRepeats, midiSeconds, renderNeedMb, repeatInfo } from './scorefix.mjs'
 import { expandRests, multiRests, playedOrder, reorder, sameOrder } from './reorder.mjs'
+import { dropLoneEndings, fixTempo } from './tempofix.mjs'
 
 const run = promisify(execFile)
 const SUPABASE_URL = process.env.SUPABASE_URL
@@ -217,6 +218,8 @@ async function prepare(score, work, { repeats = false } = {}) {
     const bass = fixBassClef(xml, score.major)
     if (bass !== xml) { xml = bass; changed = true; log('베이스 높은음자리표 → 낮은음자리표', score.id) }
     if (repeats) {
+      const le = dropLoneEndings(xml) // 1번 없이 곡 전체를 덮은 '2번 괄호' → MuseScore가 첫 바퀴에 그 마디들을 건너뜀(2026-12-27)
+      if (le.joined) { xml = le.xml; changed = true; log(`뜻 없는 2번 괄호 뺌 ${le.joined}개`, score.id) }
       const rp = fixOrphanRepeats(xml)
       if (rp.added.length) { xml = rp.xml; changed = true; log(`시작 반복표 넣음 ${rp.added.length}곳(마디 ${rp.added.slice(0, 8).map((n) => n + 1).join(',')}${rp.added.length > 8 ? '…' : ''})`, score.id) }
     }
@@ -524,6 +527,15 @@ async function phaseAudio(score) {
         mj = parseMpos(await fs.readFile(path.join(work, 'score.mpos'), 'utf8'), [{ w: 1, h: 1 }])
         mj.coords = false // 화면은 SVG가 그림 → 좌표는 안 씀, 마디 시각(t)만 씀
       } catch (e) { errors.push('measures: ' + e.message) }
+    }
+    // 되돌이표에서 되돌아갈 때 MuseScore MIDI는 빠르기를 되돌리지 않음(마디 시각은 맞음) → MIDI의 빠르기를 마디 시각에 맞게 다시 적음
+    // (2026-12-27 대표 "전수조사 해서 알아바" — One Piece #3151은 두 번째 바퀴가 절반 빠르기였음). 악보 순서로 잇기 전에 해야 자리가 맞음
+    if (mj && (await exists(path.join(work, 'score.mid'))) && /\.(musicxml|xml)$/i.test(inName)) {
+      try {
+        const m0 = await fs.readFile(path.join(work, 'score.mid'))
+        const ft = fixTempo(m0.buffer.slice(m0.byteOffset, m0.byteOffset + m0.length), mj, await fs.readFile(path.join(work, inName), 'utf8'))
+        if (ft) { await fs.writeFile(path.join(work, 'score.mid'), ft.midi); log('MIDI 빠르기 고침', id, `가장 큰 차이 ${ft.was.toFixed(2)}초 → ${ft.now.toFixed(2)}초`) }
+      } catch (e) { errors.push('tempo: ' + String(e.message).split('\n')[0]) }
     }
     if (mj && (await exists(path.join(work, 'score.mid')))) {
       try {
