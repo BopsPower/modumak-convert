@@ -29,11 +29,16 @@ const log = (...a) => console.log(new Date().toISOString(), ...a)
 // 라이브러리 경고(findlib/fallback 등)를 걷어내고 실제 메시지만 남김
 const clean = (t) => String(t).split('\n').filter(l => l && !/findlib|fallback for library|^\/lib\/|^\/usr\/lib\//.test(l)).slice(-12).join('\n')
 
+// 큰 서버(코어 8개 이상)에서는 새로 올라온 악보도 여러 개를 같이 변환(2026-12-28: 빈 음을 되살린 기타·밴드 71곡을 한꺼번에 다시 만들 때).
+// 작은 서버(e2-small)는 예전처럼 하나씩. 가상 화면 번호가 겹치지 않게 시작 번호를 벌려 줌.
+const PAR_NEW = os.cpus().length >= 8 ? Math.min(12, Math.floor(os.cpus().length / 2.5)) : 1
+let xslot = 0
+
 async function mscore(args, cwd, timeoutSec = 1500) {
   // 화면 없는 서버에서 MuseScore 실행 (xvfb-run으로 가상 화면). 페이지가 많으면 오래 걸리므로 기본 25분.
   const env = { ...process.env, HOME: cwd, XDG_RUNTIME_DIR: cwd }
   try {
-    const { stdout, stderr } = await run('xvfb-run', ['-a', MSCORE, ...args], { cwd, env, timeout: timeoutSec * 1000, maxBuffer: 32 * 1024 * 1024 })
+    const { stdout, stderr } = await run('xvfb-run', ['-a', ...(PAR_NEW > 1 ? ['-n', String(100 + 20 * (xslot++ % 40))] : []), MSCORE, ...args], { cwd, env, timeout: timeoutSec * 1000, maxBuffer: 32 * 1024 * 1024 })
     await fs.writeFile('/tmp/last-mscore.log', stdout + stderr).catch(() => {})
     return stdout + stderr
   } catch (e) {
@@ -983,17 +988,19 @@ async function tick() {
   try {
     const seen = new Set() // 이번 차례에 이미 손댄 악보는 다시 잡지 않음 (무한 반복 방지)
     for (;;) {
-      const { data, error } = await sb.from('scores').select('id, title, composer, file_path, major').eq('convert_status', 'pending').order('created_at').limit(5)
+      const { data, error } = await sb.from('scores').select('id, title, composer, file_path, major').eq('convert_status', 'pending').order('created_at').limit(PAR_NEW > 1 ? PAR_NEW * 6 : 5)
       if (error) { log('조회 실패', error.message); break }
       const fresh = (data ?? []).filter(s => !seen.has(s.id))
       if (fresh.length) {
-        for (const s of fresh) {
+        const one = async (s) => {
           seen.add(s.id)
           const job = AUDIO_FIRST ? await phaseAudio(s) : await phase1(s)
           // 건너뛴 악보는 '이번 차례 처리함'에서 빼 둠 → 그사이 다시 공개(pending)되면 같은 차례 안에서도 바로 잡음
           if (job === 'skip') seen.delete(s.id)
           else if (job) later.push(job)
         }
+        if (PAR_NEW === 1) for (const s of fresh) await one(s)
+        else await Promise.all(Array.from({ length: PAR_NEW }, async () => { while (fresh.length) await one(fresh.shift()) }))
         continue
       }
       if (!(data ?? []).length && await promoteHold()) continue
@@ -1001,7 +1008,7 @@ async function tick() {
       const job = later.shift()
       // 할 일이 없으면 기존 VBR MP3를 CBR로(한 묶음) — 끝나면 이 차례를 마치고 바로 다음 차례
       if (!job) { again = await fixVbrSome(); break }
-      if (job.extras) await phaseExtras(job)
+      if (job.extras) await Promise.all([job, ...(PAR_NEW > 1 ? later.filter((x) => x.extras).slice(0, PAR_NEW - 1) : [])].map((x, k) => { if (k) later.splice(later.indexOf(x), 1); return phaseExtras(x) }))
       else await phase2(job)
     }
   } catch (e) { log('차례 오류', e.message) } finally { busy = false }
