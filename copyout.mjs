@@ -69,7 +69,7 @@ async function scoresList() {
 }
 
 let files = 0, bytes = 0, skipped = 0, same = 0
-let bad = []
+let bad = [], ss = []
 async function put(have, name, src, size, type) {
   if (!NAME.test(name)) throw new Error('이름이 이상함 ' + name)
   if (!force && size != null && have.get(name) === size) { skipped++; return }
@@ -79,13 +79,14 @@ async function put(have, name, src, size, type) {
     const buf = Buffer.from(await data.arrayBuffer())
     if (!buf.length) throw new Error('빈 파일')
     if (type === 'audio/mpeg' && !(buf[0] === 0xff || buf.toString('latin1', 0, 3) === 'ID3')) throw new Error('MP3가 아님')
-    if (type === 'application/json') JSON.parse(buf.toString('utf8'))
+    const js = type === 'application/json' ? JSON.parse(buf.toString('utf8')) : null
     const r = await gcs(`https://storage.googleapis.com/upload/storage/v1/b/${bucket}/o?uploadType=media&fields=size,md5Hash&name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'Content-Type': type }, body: buf })
     if (!r.ok) throw Object.assign(new Error('쓰기 ' + r.status), { fatal: r.status === 403 })
     const o = await r.json()
     if (o.md5Hash !== createHash('md5').update(buf).digest('base64')) throw new Error('내용이 다름')
     files++; bytes += buf.length
     if (force && have.get(name) === buf.length) same++
+    if (js?.order === 'ss') ss.push(name.slice(0, 8))
   })
 }
 async function one(have, s) {
@@ -171,7 +172,7 @@ async function runScores() {
 }
 
 async function runOnce() {
-  files = 0; bytes = 0; skipped = 0; same = 0; bad = []
+  files = 0; bytes = 0; skipped = 0; same = 0; bad = []; ss = []
   try {
     const [have, rows] = [await listBucket(), await scoresList()]
     await say('시작', bucket, '악보', rows.length, '이미 있는 파일', have.size, force ? '덮어쓰기' : '')
@@ -187,6 +188,7 @@ async function runOnce() {
     const end = await listBucket()
     const k = (re) => [...end.keys()].filter((n) => re.test(n)).length
     if (force) await say('새로 넣은 파일', files, `${(bytes / 1e9).toFixed(2)}GB`, '그중 크기가 옛것과 같던 것', same)
+    if (force) for (let k = 0; k < ss.length; k += 30) await say('order ss', ss.length, ss.slice(k, k + 30).join(' '))
     await say(stop ? '멈춤(쓰기 권한 없음)' : '끝', '악보', k(/\/score\.mp3$/), 'measures', k(/\/measures\.json$/), 'stems', k(/\/stems\//), '전체 파일', end.size, '용량', [...end.values()].reduce((a, b) => a + b, 0), '문제', bad.length)
     for (const b of bad.slice(0, 60)) await say('문제', b)
   } catch (e) { await say('실패', e.message) }
